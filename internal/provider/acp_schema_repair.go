@@ -92,16 +92,22 @@ var (
 	schemaToolUsesArrayTail = regexp.MustCompile(`(\}\s*\}\s*\]\s*\})\s*(?:\]\s*\}|\}{0,2})\s*$`)
 	// schemaToolUsesArrayExactTail closes a name-first tool_uses array without extra-brace stripping (used with trailing text or multi-call batches).
 	schemaToolUsesArrayExactTail = regexp.MustCompile(`(\}\s*\}\s*\]\s*\})\s*$`)
+	// schemaToolUsesArrayMissingOuterBraceTail matches a name-first single-element tool_uses array that omitted its final outer `}` on end_turn without an unclosed fence.
+	schemaToolUsesArrayMissingOuterBraceTail = regexp.MustCompile(`(\}\s*\}\s*\])\s*$`)
 	// schemaInputFirstObjTail closes an input-first single tool_use/tool_uses object, capturing the clean tail and tool name while optionally stripping a stray `]}` or 1-2 stray closing braces.
 	schemaInputFirstObjTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\})\s*(?:\]\s*\}|\}{0,2})\s*$`)
 	// schemaInputFirstObjExtraBracketTail closes an input-first single tool_use/tool_uses object with a single stray `]` before the final `}` (`,"name":"..." }]}` -> `,"name":"..." }}`).
 	schemaInputFirstObjExtraBracketTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\})\s*\]\s*(\})\s*$`)
 	// schemaInputFirstObjExactTail closes an input-first single tool_use/tool_uses object without extra-brace stripping.
 	schemaInputFirstObjExactTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\})\s*$`)
+	// schemaInputFirstObjMissingOuterBraceTail matches an anchored input-first single tool_use/tool_uses object that omitted its final outer `}` on end_turn without an unclosed fence.
+	schemaInputFirstObjMissingOuterBraceTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\})\s*$`)
 	// schemaInputFirstArrayTail closes an input-first single-element tool_uses array, capturing the clean tail and tool name while optionally stripping a stray `]}` or 1-2 stray closing braces.
 	schemaInputFirstArrayTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\]\s*\})\s*(?:\]\s*\}|\}{0,2})\s*$`)
 	// schemaInputFirstArrayExactTail closes an input-first tool_uses array without extra-brace stripping.
 	schemaInputFirstArrayExactTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\]\s*\})\s*$`)
+	// schemaInputFirstArrayMissingOuterBraceTail matches an anchored input-first single-element tool_uses array that omitted its final outer `}` on end_turn without an unclosed fence.
+	schemaInputFirstArrayMissingOuterBraceTail = regexp.MustCompile(`(\}\s*,\s*"name"\s*:\s*"([^"\\]+)"\s*\}\s*\])\s*$`)
 	// schemaElemNameFirstTail closes one name-first element inside a multi-call tool_uses array.
 	schemaElemNameFirstTail = regexp.MustCompile(`(\}\s*\})\s*$`)
 	// schemaElemInputFirstTail closes one input-first element inside a multi-call tool_uses array, capturing the clean tail and tool name.
@@ -112,6 +118,8 @@ var (
 	schemaArrayCloseTail = regexp.MustCompile(`(\]\s*\})\s*$`)
 	// schemaMultiArrayCloseTail closes a multi-Edit outer array and envelope, optionally stripping a stray `]}` or 1-2 stray closing braces after the anchored `]}` (capturing the stray suffix in group 2 so callers know whether punctuation was actually stripped).
 	schemaMultiArrayCloseTail = regexp.MustCompile(`(\]\s*\})\s*(\]\s*\}|\}{1,2})?\s*$`)
+	// schemaMultiArrayMissingOuterBraceTail matches a multi-call tool_uses array that closed with `]` but omitted its final outer `}` on end_turn without an unclosed fence (each element must still close cleanly; never combined with missing-brace element repair).
+	schemaMultiArrayMissingOuterBraceTail = regexp.MustCompile(`(\]\s*)$`)
 	// schemaMultiEditMissingBracketTail closes a multi-Edit tool_uses array whose last element is anchored input-first (`,"name":"Edit"}}`) and omitted the closing `]` before the final `}`.
 	schemaMultiEditMissingBracketTail = regexp.MustCompile(`\}\s*,\s*"name"\s*:\s*"Edit"\s*\}\s*(\})\s*$`)
 	// schemaToolNameField extracts tool names from malformed envelopes for bounded, allowlist-filtered diagnostics.
@@ -209,12 +217,18 @@ type multiToolRepairCandidate struct {
 	escaped      int
 	calls        int
 	tailRepaired bool
+	tailFixed    string
 	clean        string
 	splitOffsets []int
 }
 
 // planMultiToolSchemaRepair produces a schema-validated candidate for a heterogeneous multi-call tool_uses array along with the byte offsets (in clean) of every call separator comma that must be confirmed by an isolated boundary verifier before execution.
 func planMultiToolSchemaRepair(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape, allowedNames map[string]struct{}) (multiToolRepairCandidate, bool) {
+	return planMultiToolSchemaRepairWithOptions(rawAnswer, malformed, shapes, allowedNames, false)
+}
+
+// planMultiToolSchemaRepairWithOptions is planMultiToolSchemaRepair with optional missing-outer-brace recovery for anchored tool_uses arrays on end_turn without an unclosed code fence.
+func planMultiToolSchemaRepairWithOptions(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape, allowedNames map[string]struct{}, allowMissingOuterBrace bool) (multiToolRepairCandidate, bool) {
 	if malformed == nil || malformed.afterProse || errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
 		return multiToolRepairCandidate{}, false
 	}
@@ -239,7 +253,7 @@ func planMultiToolSchemaRepair(rawAnswer string, malformed *malformedToolUseErro
 	if hasUnescapedMatch(work[arrayOpen+1:], schemaNextEnvelope) || !hasUnescapedMatch(work[arrayOpen+1:], schemaNextCall) {
 		return multiToolRepairCandidate{}, false
 	}
-	patched, escaped, calls, tailRepaired, splitOffsets, _, ok := repairMultiCallArray(work, arrayOpen, trailingText, shapes, allowedNames, false)
+	patched, escaped, calls, tailRepaired, tailFixed, splitOffsets, _, ok := repairMultiCallArray(work, arrayOpen, trailingText, shapes, allowedNames, false, allowMissingOuterBrace)
 	if !ok {
 		return multiToolRepairCandidate{}, false
 	}
@@ -248,6 +262,7 @@ func planMultiToolSchemaRepair(rawAnswer string, malformed *malformedToolUseErro
 		escaped:      escaped,
 		calls:        calls,
 		tailRepaired: tailRepaired,
+		tailFixed:    tailFixed,
 		clean:        clean,
 		splitOffsets: splitOffsets,
 	}, true
@@ -255,13 +270,19 @@ func planMultiToolSchemaRepair(rawAnswer string, malformed *malformedToolUseErro
 
 // escapeStrayQuotesBySchemaDetail is escapeStrayQuotesBySchema plus a static sub-reason when a multi-call tool_uses batch is rejected by repairMultiEditArray.
 func escapeStrayQuotesBySchemaDetail(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape) (patched string, escaped int, reason, multiReason string, ok bool) {
+	patched, escaped, reason, multiReason, _, ok = escapeStrayQuotesBySchemaWithOptions(rawAnswer, malformed, shapes, false)
+	return patched, escaped, reason, multiReason, ok
+}
+
+// escapeStrayQuotesBySchemaWithOptions is escapeStrayQuotesBySchemaDetail with optional missing-outer-brace recovery on anchored tails (never unanchored name-first tool_use:{...}) for end_turn answers without an unclosed code fence, returning tailFixed when structural tail punctuation was repaired.
+func escapeStrayQuotesBySchemaWithOptions(rawAnswer string, malformed *malformedToolUseError, shapes map[string]toolShape, allowMissingOuterBrace bool) (patched string, escaped int, reason, multiReason, tailFixed string, ok bool) {
 	if malformed == nil || malformed.afterProse || errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
-		return "", 0, "not a complete tool call", "", false
+		return "", 0, "not a complete tool call", "", "", false
 	}
 	clean := strings.TrimSpace(stripCodeFence(rawAnswer))
 	envHead := schemaEnvelopeHead.FindStringSubmatchIndex(clean)
 	if envHead == nil {
-		return "", 0, "envelope head mismatch", "", false
+		return "", 0, "envelope head mismatch", "", "", false
 	}
 	hasLeadingText := envHead[2] >= 0
 	work := clean
@@ -288,13 +309,13 @@ func escapeStrayQuotesBySchemaDetail(rawAnswer string, malformed *malformedToolU
 	var body, cleanTail string
 	if inArray {
 		if hasUnescapedMatch(work[arrayOpen+1:], schemaNextEnvelope) {
-			return "", 0, "multiple envelopes", "", false
+			return "", 0, "multiple envelopes", "", "", false
 		}
 		if hasUnescapedMatch(work[arrayOpen+1:], schemaNextCall) {
-			if patched, escaped, subReason, ok := repairMultiEditArray(work, arrayOpen, trailingText, shapes); ok {
-				return patched, escaped, "", "", true
+			if patched, escaped, multiTailFixed, subReason, ok := repairMultiEditArrayWithOptions(work, arrayOpen, trailingText, shapes, allowMissingOuterBrace); ok {
+				return patched, escaped, "", "", multiTailFixed, true
 			} else {
-				return "", 0, "multiple tool calls in tool_uses", subReason, false
+				return "", 0, "multiple tool calls in tool_uses", subReason, "", false
 			}
 		}
 	}
@@ -312,15 +333,24 @@ func escapeStrayQuotesBySchemaDetail(rawAnswer string, malformed *malformedToolU
 		if tail := tailPat.FindStringSubmatchIndex(work[bodyStart:]); tail != nil {
 			body = work[bodyStart : bodyStart+tail[0]]
 			cleanTail = work[bodyStart+tail[2] : bodyStart+tail[3]]
+		} else if inArray && allowMissingOuterBrace && trailingText == "" {
+			mo := schemaToolUsesArrayMissingOuterBraceTail.FindStringSubmatchIndex(work[bodyStart:])
+			if mo == nil {
+				return "", 0, "envelope tail mismatch", "", "", false
+			}
+			body = work[bodyStart : bodyStart+mo[0]]
+			cleanTail = work[bodyStart+mo[2]:bodyStart+mo[3]] + "}"
+			tailFixed = "missing_outer_brace"
 		} else if !inArray && trailingText == "" {
 			extra := schemaToolUseExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:])
 			if extra == nil {
-				return "", 0, "envelope tail mismatch", "", false
+				return "", 0, "envelope tail mismatch", "", "", false
 			}
 			body = work[bodyStart : bodyStart+extra[0]]
 			cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[4]:bodyStart+extra[5]]
+			tailFixed = "extra_bracket"
 		} else {
-			return "", 0, "envelope tail mismatch", "", false
+			return "", 0, "envelope tail mismatch", "", "", false
 		}
 	} else if inputHead := schemaInputFirstHead.FindStringIndex(work[callStart:]); inputHead != nil {
 		bodyStart = callStart + inputHead[1]
@@ -339,33 +369,52 @@ func escapeStrayQuotesBySchemaDetail(rawAnswer string, malformed *malformedToolU
 			name = work[bodyStart+tail[4] : bodyStart+tail[5]]
 			body = work[bodyStart : bodyStart+tail[0]]
 			cleanTail = work[bodyStart+tail[2] : bodyStart+tail[3]]
-		} else if !inArray && trailingText == "" {
-			extra := schemaInputFirstObjExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:])
-			if extra == nil {
-				return "", 0, "envelope tail mismatch", "", false
+		} else if inArray && allowMissingOuterBrace && trailingText == "" {
+			mo := schemaInputFirstArrayMissingOuterBraceTail.FindStringSubmatchIndex(work[bodyStart:])
+			if mo == nil {
+				return "", 0, "envelope tail mismatch", "", "", false
 			}
-			name = work[bodyStart+extra[4] : bodyStart+extra[5]]
-			body = work[bodyStart : bodyStart+extra[0]]
-			cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[6]:bodyStart+extra[7]]
+			name = work[bodyStart+mo[4] : bodyStart+mo[5]]
+			body = work[bodyStart : bodyStart+mo[0]]
+			cleanTail = work[bodyStart+mo[2]:bodyStart+mo[3]] + "}"
+			tailFixed = "missing_outer_brace"
+		} else if !inArray && trailingText == "" {
+			if extra := schemaInputFirstObjExtraBracketTail.FindStringSubmatchIndex(work[bodyStart:]); extra != nil {
+				name = work[bodyStart+extra[4] : bodyStart+extra[5]]
+				body = work[bodyStart : bodyStart+extra[0]]
+				cleanTail = work[bodyStart+extra[2]:bodyStart+extra[3]] + work[bodyStart+extra[6]:bodyStart+extra[7]]
+				tailFixed = "extra_bracket"
+			} else if allowMissingOuterBrace {
+				mo := schemaInputFirstObjMissingOuterBraceTail.FindStringSubmatchIndex(work[bodyStart:])
+				if mo == nil {
+					return "", 0, "envelope tail mismatch", "", "", false
+				}
+				name = work[bodyStart+mo[4] : bodyStart+mo[5]]
+				body = work[bodyStart : bodyStart+mo[0]]
+				cleanTail = work[bodyStart+mo[2]:bodyStart+mo[3]] + "}"
+				tailFixed = "missing_outer_brace"
+			} else {
+				return "", 0, "envelope tail mismatch", "", "", false
+			}
 		} else {
-			return "", 0, "envelope tail mismatch", "", false
+			return "", 0, "envelope tail mismatch", "", "", false
 		}
 	} else {
-		return "", 0, "call head mismatch", "", false
+		return "", 0, "call head mismatch", "", "", false
 	}
 	if hasUnescapedMatch(body, schemaNextEnvelope) {
-		return "", 0, "multiple envelopes", "", false
+		return "", 0, "multiple envelopes", "", "", false
 	}
 	shape, known := shapes[name]
 	if !known {
-		return "", 0, "tool has no parameter schema", "", false
+		return "", 0, "tool has no parameter schema", "", "", false
 	}
 	repairedBody, seen, escaped, reason := repairInputBody(body, shape)
 	if reason != "" {
-		return "", 0, reason, "", false
+		return "", 0, reason, "", "", false
 	}
 	if escaped == 0 {
-		return "", 0, "no stray quote found", "", false
+		return "", 0, "no stray quote found", "", "", false
 	}
 	var out strings.Builder
 	out.WriteString(work[:bodyStart])
@@ -380,51 +429,77 @@ func escapeStrayQuotesBySchemaDetail(rawAnswer string, malformed *malformedToolU
 	}
 	patched = out.String()
 	if reason := checkRepairedCalls(patched, []repairedCallSpec{{name: name, shape: shape, seen: seen}}); reason != "" {
-		return "", 0, reason, "", false
+		return "", 0, reason, "", "", false
 	}
-	return patched, escaped, "", "", true
+	return patched, escaped, "", "", tailFixed, true
 }
 
 // repairMultiEditArray escapes stray quotes across a homogeneous parallel Edit batch in tool_uses:[...].
 // Restricting deterministic multi-call splitting strictly to homogeneous Edit batches avoids prompt-injection escalation from a single Write/Edit document into Bash or Write calls while covering parallel Edit batches observed in long workflows. Heterogeneous batches instead use planMultiToolSchemaRepair + fast-model boundary verification. On rejection it returns a static, content-free sub-reason for diagnostics.
 func repairMultiEditArray(work string, arrayOpen int, trailingText string, shapes map[string]toolShape) (string, int, string, bool) {
-	patched, escaped, _, _, _, subReason, ok := repairMultiCallArray(work, arrayOpen, trailingText, shapes, nil, true)
+	patched, escaped, _, subReason, ok := repairMultiEditArrayWithOptions(work, arrayOpen, trailingText, shapes, false)
 	return patched, escaped, subReason, ok
 }
 
-func repairMultiCallArray(work string, arrayOpen int, trailingText string, shapes map[string]toolShape, allowedNames map[string]struct{}, editOnly bool) (string, int, int, bool, []int, string, bool) {
+func repairMultiEditArrayWithOptions(work string, arrayOpen int, trailingText string, shapes map[string]toolShape, allowMissingOuterBrace bool) (string, int, string, string, bool) {
+	patched, escaped, _, _, tailFixed, _, subReason, ok := repairMultiCallArray(work, arrayOpen, trailingText, shapes, nil, true, allowMissingOuterBrace)
+	return patched, escaped, tailFixed, subReason, ok
+}
+
+func repairMultiCallArray(work string, arrayOpen int, trailingText string, shapes map[string]toolShape, allowedNames map[string]struct{}, editOnly, allowMissingOuterBrace bool) (string, int, int, bool, string, []int, string, bool) {
 	if arrayOpen < 0 {
-		return "", 0, 0, false, nil, "no edit schema", false
+		return "", 0, 0, false, "", nil, "no edit schema", false
 	}
 	if editOnly {
 		if _, hasEdit := shapes["Edit"]; !hasEdit {
-			return "", 0, 0, false, nil, "no edit schema", false
+			return "", 0, 0, false, "", nil, "no edit schema", false
 		}
 	}
 	var arrayBody, arrayClose string
 	tailRepaired := false
+	tailFixed := ""
 	if trailingText == "" {
 		if closeMatch := schemaMultiArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:]); closeMatch != nil {
 			arrayBody = work[arrayOpen+1 : arrayOpen+1+closeMatch[0]]
 			arrayClose = work[arrayOpen+1+closeMatch[2] : arrayOpen+1+closeMatch[3]]
 			if closeMatch[4] >= 0 && closeMatch[5] > closeMatch[4] {
 				tailRepaired = true
+				tailFixed = "extra_closing"
+			}
+		} else if allowMissingOuterBrace {
+			if mo := schemaMultiArrayMissingOuterBraceTail.FindStringSubmatchIndex(work[arrayOpen+1:]); mo != nil {
+				arrayBody = work[arrayOpen+1 : arrayOpen+1+mo[0]]
+				arrayClose = "]}"
+				tailRepaired = true
+				tailFixed = "missing_outer_brace"
+			} else if editOnly {
+				if mb := schemaMultiEditMissingBracketTail.FindStringSubmatchIndex(work[arrayOpen+1:]); mb != nil {
+					arrayBody = work[arrayOpen+1 : arrayOpen+1+mb[2]]
+					arrayClose = "]}"
+					tailRepaired = true
+					tailFixed = "missing_bracket"
+				} else {
+					return "", 0, 0, false, "", nil, "tail mismatch", false
+				}
+			} else {
+				return "", 0, 0, false, "", nil, "tail mismatch", false
 			}
 		} else if editOnly {
 			if mb := schemaMultiEditMissingBracketTail.FindStringSubmatchIndex(work[arrayOpen+1:]); mb != nil {
 				arrayBody = work[arrayOpen+1 : arrayOpen+1+mb[2]]
 				arrayClose = "]}"
 				tailRepaired = true
+				tailFixed = "missing_bracket"
 			} else {
-				return "", 0, 0, false, nil, "tail mismatch", false
+				return "", 0, 0, false, "", nil, "tail mismatch", false
 			}
 		} else {
-			return "", 0, 0, false, nil, "tail mismatch", false
+			return "", 0, 0, false, "", nil, "tail mismatch", false
 		}
 	} else {
 		closeMatch := schemaArrayCloseTail.FindStringSubmatchIndex(work[arrayOpen+1:])
 		if closeMatch == nil {
-			return "", 0, 0, false, nil, "tail mismatch", false
+			return "", 0, 0, false, "", nil, "tail mismatch", false
 		}
 		arrayBody = work[arrayOpen+1 : arrayOpen+1+closeMatch[0]]
 		arrayClose = work[arrayOpen+1+closeMatch[2] : arrayOpen+1+closeMatch[3]]
@@ -442,7 +517,7 @@ func repairMultiCallArray(work string, arrayOpen int, trailingText string, shape
 		}
 	}
 	if len(splitCommas) == 0 {
-		return "", 0, 0, false, nil, "no call separator", false
+		return "", 0, 0, false, "", nil, "no call separator", false
 	}
 	var out strings.Builder
 	out.WriteString(work[:arrayOpen+1])
@@ -464,7 +539,7 @@ func repairMultiCallArray(work string, arrayOpen int, trailingText string, shape
 			head = trimmed[:callHead[1]]
 			tailIdx := schemaElemNameFirstTail.FindStringSubmatchIndex(trimmed[callHead[1]:])
 			if tailIdx == nil {
-				return "", 0, 0, false, nil, "element tail mismatch", false
+				return "", 0, 0, false, "", nil, "element tail mismatch", false
 			}
 			elemBody = trimmed[callHead[1] : callHead[1]+tailIdx[0]]
 			tail = trimmed[callHead[1]+tailIdx[2] : callHead[1]+tailIdx[3]]
@@ -474,43 +549,46 @@ func repairMultiCallArray(work string, arrayOpen int, trailingText string, shape
 				name = trimmed[inputHead[1]+tailIdx[4] : inputHead[1]+tailIdx[5]]
 				elemBody = trimmed[inputHead[1] : inputHead[1]+tailIdx[0]]
 				tail = trimmed[inputHead[1]+tailIdx[2] : inputHead[1]+tailIdx[3]]
-			} else if editOnly && idx == len(splitCommas) {
+			} else if editOnly && idx == len(splitCommas) && tailFixed != "missing_outer_brace" {
 				mb := schemaElemInputFirstMissingBraceTail.FindStringSubmatchIndex(trimmed[inputHead[1]:])
 				if mb == nil {
-					return "", 0, 0, false, nil, "element tail mismatch", false
+					return "", 0, 0, false, "", nil, "element tail mismatch", false
 				}
 				name = "Edit"
 				elemBody = trimmed[inputHead[1] : inputHead[1]+mb[0]]
 				tail = trimmed[inputHead[1]+mb[2]:inputHead[1]+mb[3]] + "}"
 				tailRepaired = true
+				if tailFixed == "" {
+					tailFixed = "missing_brace"
+				}
 			} else {
-				return "", 0, 0, false, nil, "element tail mismatch", false
+				return "", 0, 0, false, "", nil, "element tail mismatch", false
 			}
 		} else {
-			return "", 0, 0, false, nil, "element head mismatch", false
+			return "", 0, 0, false, "", nil, "element head mismatch", false
 		}
 		if editOnly && name != "Edit" {
-			return "", 0, 0, false, nil, "non-edit tool", false
+			return "", 0, 0, false, "", nil, "non-edit tool", false
 		}
 		if !editOnly && len(allowedNames) > 0 {
 			if _, ok := allowedNames[name]; !ok {
-				return "", 0, 0, false, nil, "tool not offered", false
+				return "", 0, 0, false, "", nil, "tool not offered", false
 			}
 		}
 		if hasUnescapedMatch(elemBody, schemaNextCall) || hasUnescapedMatch(elemBody, schemaNextEnvelope) {
-			return "", 0, 0, false, nil, "nested call boundary", false
+			return "", 0, 0, false, "", nil, "nested call boundary", false
 		}
 		shape, hasShape := shapes[name]
 		var (repairedBody string; seen []string; n int; reason string)
 		if hasShape {
 			repairedBody, seen, n, reason = repairInputBody(elemBody, shape)
 			if reason != "" {
-				return "", 0, 0, false, nil, reason, false
+				return "", 0, 0, false, "", nil, reason, false
 			}
 		} else if !editOnly && strings.TrimSpace(elemBody) == "" {
 			repairedBody = elemBody
 		} else {
-			return "", 0, 0, false, nil, "tool has no parameter schema", false
+			return "", 0, 0, false, "", nil, "tool has no parameter schema", false
 		}
 		totalEscaped += n
 		specs = append(specs, repairedCallSpec{name: name, shape: shape, seen: seen, escaped: n})
@@ -526,9 +604,9 @@ func repairMultiCallArray(work string, arrayOpen int, trailingText string, shape
 	}
 	if (totalEscaped == 0 && !tailRepaired) || len(specs) < 2 {
 		if len(specs) < 2 {
-			return "", 0, 0, false, nil, "fewer than two calls", false
+			return "", 0, 0, false, "", nil, "fewer than two calls", false
 		}
-		return "", 0, 0, false, nil, "no stray quote found", false
+		return "", 0, 0, false, "", nil, "no stray quote found", false
 	}
 	if trailingText != "" {
 		out.WriteString(arrayClose[:len(arrayClose)-1])
@@ -539,13 +617,13 @@ func repairMultiCallArray(work string, arrayOpen int, trailingText string, shape
 	}
 	patched := out.String()
 	if reason := checkRepairedCalls(patched, specs); reason != "" {
-		return "", 0, 0, false, nil, reason, false
+		return "", 0, 0, false, "", nil, reason, false
 	}
 	splitOffsets := make([]int, len(splitCommas))
 	for i, c := range splitCommas {
 		splitOffsets[i] = arrayOpen + 1 + c
 	}
-	return patched, totalEscaped, len(specs), tailRepaired, splitOffsets, "", true
+	return patched, totalEscaped, len(specs), tailRepaired, tailFixed, splitOffsets, "", true
 }
 
 // repairInputBody escapes stray quotes in the JSON object body of one tool call's input according to shape.

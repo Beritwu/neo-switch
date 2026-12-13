@@ -758,3 +758,76 @@ func TestPlanMultiToolSchemaRepair(t *testing.T) {
 		t.Fatal("expected multiline file_path in multi-tool candidate to be rejected")
 	}
 }
+
+func TestSchemaRepairCompoundMissingOuterBrace(t *testing.T) {
+	shapes := map[string]toolShape{
+		"Write": {types: map[string]string{"file_path": "string", "content": "string"}, required: []string{"file_path", "content"}},
+		"Edit":  {types: map[string]string{"file_path": "string", "old_string": "string", "new_string": "string"}, required: []string{"file_path", "old_string", "new_string"}},
+		"Bash":  {types: map[string]string{"command": "string"}, required: []string{"command"}},
+	}
+	allowed := map[string]struct{}{"Write": {}, "Edit": {}, "Bash": {}}
+
+	// 1. Anchored single-call forms with stray quotes + missing outer '}' recover only when allowMissingOuterBrace is true.
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		wantEscaped int
+	}{
+		{
+			"name-first tool_uses array missing outer brace",
+			`{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"say "hi""}}]`,
+			2,
+		},
+		{
+			"input-first tool_uses array missing outer brace",
+			`{"tool_uses":[{"input":{"file_path":"a.md","content":"say "hi""},"name":"Write"}]`,
+			2,
+		},
+		{
+			"input-first tool_use object missing outer brace",
+			`{"tool_use":{"input":{"file_path":"a.md","content":"say "hi""},"name":"Write"}`,
+			2,
+		},
+		{
+			"homogeneous multi-Edit missing outer brace",
+			`{"tool_uses":[{"name":"Edit","input":{"file_path":"a.go","old_string":"x","new_string":""y""}},{"name":"Edit","input":{"file_path":"b.go","old_string":"m","new_string":""n""}}]`,
+			4,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, _, _, ok := escapeStrayQuotesBySchemaWithOptions(tc.raw, malformedCall, shapes, false); ok {
+				t.Fatal("must not repair missing outer brace when allowMissingOuterBrace=false")
+			}
+			patched, escaped, reason, multiReason, tailFixed, ok := escapeStrayQuotesBySchemaWithOptions(tc.raw, malformedCall, shapes, true)
+			if !ok || escaped != tc.wantEscaped || tailFixed != "missing_outer_brace" {
+				t.Fatalf("ok=%v escaped=%d (want %d) tailFixed=%q reason=%q multiReason=%q", ok, escaped, tc.wantEscaped, tailFixed, reason, multiReason)
+			}
+			parts, detail, err := parseAnswerDetail(patched)
+			if err != nil || !detail.exact || len(parts) == 0 {
+				t.Fatalf("patched did not decode cleanly: parts=%d exact=%v err=%v", len(parts), detail.exact, err)
+			}
+		})
+	}
+
+	// 2. Unanchored name-first tool_use:{...} ending in }} must STAY rejected even with allowMissingOuterBrace=true.
+	unanchored := `{"tool_use":{"name":"Write","input":{"file_path":"a.go","content":"fn() { "x" }}"}`
+	if _, _, _, _, _, ok := escapeStrayQuotesBySchemaWithOptions(unanchored, malformedCall, shapes, true); ok {
+		t.Fatal("unanchored name-first tool_use ending in }} must be rejected")
+	}
+
+	// 3. Do not chain missing outer '}' with missing element '}' in multi-Edit.
+	doubleMissing := `{"tool_uses":[{"input":{"file_path":"a.go","old_string":"x","new_string":""y""},"name":"Edit"},{"input":{"file_path":"b.go","old_string":"m","new_string":""n""},"name":"Edit"]`
+	if _, _, _, _, _, ok := escapeStrayQuotesBySchemaWithOptions(doubleMissing, malformedCall, shapes, true); ok {
+		t.Fatal("must not chain missing outer brace with missing element brace")
+	}
+
+	// 4. Heterogeneous multi-tool with stray quotes + missing outer '}' plans candidate requiring boundary verification.
+	hetero := `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"say "hi""}},{"name":"Bash","input":{"command":"echo "ok""}}]`
+	if _, _, reason, multiReason, _, ok := escapeStrayQuotesBySchemaWithOptions(hetero, malformedCall, shapes, true); ok || reason != "multiple tool calls in tool_uses" || multiReason != "non-edit tool" {
+		t.Fatalf("hetero deterministic check: ok=%v reason=%q multiReason=%q", ok, reason, multiReason)
+	}
+	cand, ok := planMultiToolSchemaRepairWithOptions(hetero, malformedCall, shapes, allowed, true)
+	if !ok || cand.calls != 2 || cand.escaped != 4 || cand.tailFixed != "missing_outer_brace" {
+		t.Fatalf("planMultiToolSchemaRepairWithOptions: ok=%v calls=%d escaped=%d tailFixed=%q", ok, cand.calls, cand.escaped, cand.tailFixed)
+	}
+}

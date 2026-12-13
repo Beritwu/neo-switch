@@ -696,6 +696,14 @@ func runFakeACP(mode string) {
 				default:
 					p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
 				}
+			case "tail-fix-reminder":
+				switch sessionPrompts[p.sid] {
+				case 1:
+					p.answer = `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"say "hi""}}]`
+				default:
+					hasReminder := strings.Contains(text, "close the JSON envelope completely")
+					p.answer = fmt.Sprintf(`{"text":"prompt=%d reminder=%v"}`, sessionPrompts[p.sid], hasReminder)
+				}
 			case "thought":
 				p.thought = "First thought.| Second thought."
 				p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])

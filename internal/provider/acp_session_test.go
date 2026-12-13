@@ -1257,3 +1257,118 @@ func TestForkMinimumBenefitGuardSkipsZeroSavingsFork(t *testing.T) {
 		t.Fatalf("expected zero-savings multi-prompt fork to be skipped (parent=none), got %q", got)
 	}
 }
+
+func TestReuseMissAndForkSkipDiagnostics(t *testing.T) {
+	now := time.Now()
+	conv := []*genai.Content{
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u0"}}},
+		{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "m1"}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u2"}}},
+		{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "m3"}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u4"}}},
+	}
+	keys := historyKeys(conv)
+
+	// 1. no_idle captures active, expiredCount, ownerActive, and parentActive.
+	subOwner := "cc1\x00agent\x00sub-1"
+	auxOwner := "cc1\x00agent\x00sub-1\x00auxiliary\x00summary-extraction"
+	expSess := &acpSession{id: "old", owner: "other", model: "m1", idleSince: now.Add(-2 * time.Hour)}
+	c := &acpConn{active: 3, idle: []*acpSession{expSess}, activeOwners: map[string]int{subOwner: 1, auxOwner: 2}}
+	_, _, _, miss, detail := c.claimWithRoles(keys, contentRoles(conv), roleOther, auxOwner, "m1")
+	if miss != "no_idle" || detail.active != 3 || detail.idleSessions != 0 || detail.expiredCount != 1 || !detail.ownerActive || !detail.parentActive || detail.reqMsgs != 5 {
+		t.Fatalf("no_idle detail=%+v miss=%q", detail, miss)
+	}
+
+	// 2. no_owner_session captures parentIdleMsgs and parentActive.
+	parentSess := &acpSession{id: "sub", owner: subOwner, model: "m1", msgCount: 4, idleSince: now}
+	c2 := &acpConn{active: 2, idle: []*acpSession{parentSess}, activeOwners: map[string]int{auxOwner: 1}}
+	_, _, _, miss2, detail2 := c2.claimWithRoles(keys, contentRoles(conv), roleOther, auxOwner, "m1")
+	if miss2 != "no_owner_session" || detail2.active != 2 || detail2.idleSessions != 1 || detail2.ownerActive || detail2.parentActive || detail2.parentIdleMsgs != 4 {
+		t.Fatalf("no_owner_session detail=%+v miss=%q", detail2, miss2)
+	}
+
+	// 3. acquireForkSourceDetail static reasons.
+	if _, _, _, reason := (&acpConn{sessionFork: false}).acquireForkSourceDetail(keys, "cc1", "m1", 1); reason != "fork_disabled" {
+		t.Fatalf("fork_disabled got %q", reason)
+	}
+	if _, _, _, reason := (&acpConn{sessionFork: true}).acquireForkSourceDetail(keys[:3], "cc1", "m1", 1); reason != "too_short" {
+		t.Fatalf("too_short got %q", reason)
+	}
+	if _, _, _, reason := (&acpConn{sessionFork: true, retired: true}).acquireForkSourceDetail(keys, "cc1", "m1", 1); reason != "retired" {
+		t.Fatalf("retired got %q", reason)
+	}
+	if _, _, _, reason := (&acpConn{sessionFork: true}).acquireForkSourceDetail(keys, "cc1", "m1", 1); reason != "no_idle" {
+		t.Fatalf("no_idle got %q", reason)
+	}
+	if _, _, _, reason := (&acpConn{sessionFork: true, idle: []*acpSession{{id: "x", key: "other", idleSince: now}}}).acquireForkSourceDetail(keys, "cc1", "m1", 1); reason != "no_prefix_match" {
+		t.Fatalf("no_prefix_match got %q", reason)
+	}
+
+	// 4. acpExchange.release() is idempotent and clears activeOwners.
+	c3 := &acpConn{active: 1}
+	c3.trackOwner(subOwner)
+	x := &acpExchange{c: c3, owner: subOwner, ownerTracked: true}
+	x.release()
+	x.release()
+	if c3.active != 0 || len(c3.activeOwners) != 0 {
+		t.Fatalf("after double release: active=%d activeOwners=%v", c3.active, c3.activeOwners)
+	}
+}
+
+func TestTailFixReminderSentOnceAndClearedOnCleanTurn(t *testing.T) {
+	a := newFakeACP(t, "tail-fix-reminder")
+	toolConfig := &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{
+			{Name: "Write", ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"file_path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []any{"file_path", "content"}}},
+		}}},
+	}
+	// Turn 1: compound stray quotes + missing outer '}' repaired locally -> must set tailFixReminder.
+	r1 := translate.Request{
+		Config:   toolConfig,
+		Origin:   translate.Origin{Session: "cc1", Class: "main", Kind: "main"},
+		Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "turn1"}}}},
+	}
+	resp1, err := a.Generate(context.Background(), r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts1 := resp1.Candidates[0].Content.Parts
+	if len(parts1) != 1 || parts1[0].FunctionCall == nil || parts1[0].FunctionCall.Name != "Write" {
+		t.Fatalf("turn1 parts=%#v, want repaired Write call", parts1)
+	}
+
+	// Turn 2: must reuse same session and include acpTailFixReminder; fake returns clean text -> clears reminder.
+	r2 := translate.Request{
+		Config: toolConfig,
+		Origin: r1.Origin,
+		Contents: []*genai.Content{
+			r1.Contents[0],
+			{Role: genai.RoleModel, Parts: parts1},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: parts1[0].FunctionCall.ID, Name: "Write", Response: map[string]any{"ok": true}}}}},
+		},
+	}
+	resp2, err := a.Generate(context.Background(), r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := generatedText(t, resp2); !strings.Contains(got, "prompt=2") || !strings.Contains(got, "reminder=true") {
+		t.Fatalf("turn2=%q, want prompt=2 reminder=true", got)
+	}
+
+	// Turn 3: clean turn 2 cleared tailFixReminder -> must NOT send reminder again.
+	r3 := translate.Request{
+		Config: toolConfig,
+		Origin: r1.Origin,
+		Contents: append(slices.Clone(r2.Contents),
+			&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+			&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "turn3"}}},
+		),
+	}
+	resp3, err := a.Generate(context.Background(), r3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := generatedText(t, resp3); !strings.Contains(got, "prompt=3") || !strings.Contains(got, "reminder=false") {
+		t.Fatalf("turn3=%q, want prompt=3 reminder=false", got)
+	}
+}

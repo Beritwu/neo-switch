@@ -96,6 +96,8 @@ type acpSession struct {
 	consecutiveRepairs int
 	// consecutiveNoEnvelope counts back-to-back plain-prose turns that omitted the JSON envelope; a single plain-prose slip under systemPrompted keeps the session with a next-turn reminder, while a second consecutive format-drift turn closes the session.
 	consecutiveNoEnvelope int
+	// tailFixReminder is set after a locally repaired closing-punctuation tail (e.g. missing_outer_brace, missing_bracket, missing_brace, extra_bracket) so the next continued turn appends a one-line closing reminder to break in-session drift without closing the session or counting toward consecutiveRepairs.
+	tailFixReminder bool
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.
@@ -284,9 +286,14 @@ func compactionSkip(s *acpSession, key string) (int, bool) {
 	return 0, false
 }
 
-// keyMismatchDetail carries bounded, privacy-safe counts describing why claim returned key_mismatch.
+// keyMismatchDetail carries bounded, privacy-safe counts describing why claim missed (populated with concurrency/pool stats on every miss and prefix-divergence fields on key_mismatch).
 type keyMismatchDetail struct {
 	reqMsgs          int
+	active           int
+	idleSessions     int
+	expiredCount     int
+	ownerActive      bool
+	parentActive     bool
 	ownerIdle        int
 	ownerMaxMsgs     int
 	ownerEmptyBranch bool
@@ -432,21 +439,39 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 		}
 		break
 	}
+	parent := parentOwnerFor(owner)
+	parentIdleMsgs := 0
+	if parent != "" {
+		for _, s := range c.idle {
+			if s.owner == parent && s.msgCount > parentIdleMsgs {
+				parentIdleMsgs = s.msgCount
+			}
+		}
+	}
+	baseDetail := keyMismatchDetail{
+		reqMsgs:        len(keys) - 1,
+		active:         c.active,
+		idleSessions:   len(c.idle),
+		expiredCount:   len(expired),
+		ownerActive:    owner != "" && c.activeOwners[owner] > 1,
+		parentActive:   parent != "" && c.activeOwners[parent] > 0,
+		parentIdleMsgs: parentIdleMsgs,
+	}
 	for _, s := range expired {
 		if s.model != model || !matchesRole(s) {
 			continue
 		}
 		if s.key == keys[held] {
-			return nil, 0, 0, "expired", keyMismatchDetail{}
+			return nil, 0, 0, "expired", baseDetail
 		}
 		if role == roleCompaction {
 			if _, ok := compactionSkip(s, keys[held]); ok {
-				return nil, 0, 0, "expired", keyMismatchDetail{}
+				return nil, 0, 0, "expired", baseDetail
 			}
 		}
 	}
 	if len(c.idle) == 0 {
-		return nil, 0, 0, "no_idle", keyMismatchDetail{}
+		return nil, 0, 0, "no_idle", baseDetail
 	}
 	var (
 		sameOwnerModel, sameOwnerOtherModel, keyOtherOwner bool
@@ -522,30 +547,20 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 				}
 			}
 		}
-		parentIdleMsgs := 0
-		if parent := parentOwnerFor(owner); parent != "" {
-			for _, s := range c.idle {
-				if s.owner == parent && s.msgCount > parentIdleMsgs {
-					parentIdleMsgs = s.msgCount
-				}
-			}
-		}
-		return nil, 0, 0, "key_mismatch", keyMismatchDetail{
-			reqMsgs:          len(keys) - 1,
-			ownerIdle:        ownerIdle,
-			ownerMaxMsgs:     ownerMaxMsgs,
-			ownerEmptyBranch: role == roleOther && !ownerNonEmptyBranch,
-			ownerBranchMsgs:  ownerBranchMsgs,
-			commonPrefix:     commonPrefix,
-			diffRole:         diffRole,
-			parentIdleMsgs:   parentIdleMsgs,
-		}
+		detail := baseDetail
+		detail.ownerIdle = ownerIdle
+		detail.ownerMaxMsgs = ownerMaxMsgs
+		detail.ownerEmptyBranch = role == roleOther && !ownerNonEmptyBranch
+		detail.ownerBranchMsgs = ownerBranchMsgs
+		detail.commonPrefix = commonPrefix
+		detail.diffRole = diffRole
+		return nil, 0, 0, "key_mismatch", detail
 	case sameOwnerOtherModel:
-		return nil, 0, 0, "model_mismatch", keyMismatchDetail{}
+		return nil, 0, 0, "model_mismatch", baseDetail
 	case keyOtherOwner:
-		return nil, 0, 0, "key_matches_other_owner", keyMismatchDetail{}
+		return nil, 0, 0, "key_matches_other_owner", baseDetail
 	default:
-		return nil, 0, 0, "no_owner_session", keyMismatchDetail{}
+		return nil, 0, 0, "no_owner_session", baseDetail
 	}
 }
 
@@ -650,25 +665,41 @@ func (c *acpConn) reapCompacted(owner, ccSession string, isMain bool, started ti
 
 // acquireForkSource finds the best idle session whose exact conversation key matches a prefix of keys strictly past minFrom (at least one full user+model exchange) and pins it against claim/mutation/eviction until release runs. It matches s.key directly (never s.branch) so forked sessions never inherit unrelated background exchanges.
 func (c *acpConn) acquireForkSource(keys []string, ccSession, model string, minFrom int) (*acpSession, int, func()) {
+	src, from, release, _ := c.acquireForkSourceDetail(keys, ccSession, model, minFrom)
+	return src, from, release
+}
+
+// acquireForkSourceDetail is acquireForkSource plus a static privacy-safe reason when no fork source is acquired.
+func (c *acpConn) acquireForkSourceDetail(keys []string, ccSession, model string, minFrom int) (*acpSession, int, func(), string) {
 	held := len(keys) - 2
 	start := max(2, minFrom+1)
-	if !c.sessionFork || held < start {
-		return nil, 0, nil
+	if !c.sessionFork {
+		return nil, 0, nil, "fork_disabled"
+	}
+	if held < start {
+		return nil, 0, nil, "too_short"
 	}
 	c.mu.Lock()
 	if c.retired {
 		c.mu.Unlock()
-		return nil, 0, nil
+		return nil, 0, nil, "retired"
 	}
 	if c.conn != nil {
 		select {
 		case <-c.conn.Done():
 			c.mu.Unlock()
-			return nil, 0, nil
+			return nil, 0, nil, "retired"
 		default:
 		}
 	}
 	expired := c.expireLocked(time.Now())
+	if len(c.idle) == 0 {
+		c.mu.Unlock()
+		if len(expired) > 0 {
+			go c.closeSessions(expired)
+		}
+		return nil, 0, nil, "no_idle"
+	}
 	at := make(map[string]int, held-start+1)
 	for m := start; m <= held; m++ {
 		at[keys[m]] = m
@@ -689,7 +720,7 @@ func (c *acpConn) acquireForkSource(keys []string, ccSession, model string, minF
 		if len(expired) > 0 {
 			go c.closeSessions(expired)
 		}
-		return nil, 0, nil
+		return nil, 0, nil, "no_prefix_match"
 	}
 	best.forking++
 	c.mu.Unlock()
@@ -704,7 +735,7 @@ func (c *acpConn) acquireForkSource(keys []string, ccSession, model string, minF
 		}
 		c.mu.Unlock()
 	}
-	return best, bestFrom, release
+	return best, bestFrom, release, ""
 }
 
 func betterForkSource(s, best *acpSession, m, bestFrom int, ccSession, model string) bool {
@@ -868,9 +899,13 @@ type acpExchange struct {
 	// branch is the main history a background session continues from, when it started from it or caught up with it for this request; "" when it continued its own exchange.
 	branch     string
 	branchMsgs int
-	// reuseMiss records why continuation did not reuse an idle session, for multi-prompt new_session logs.
+	// reuseMiss, missDetail, and forkSkip record why continuation did not reuse or fork an idle session, for multi-prompt new_session logs.
 	reuseMiss  string
 	missDetail keyMismatchDetail
+	forkSkip   string
+	// ownerTracked records whether x.owner was incremented in c.activeOwners so release() decrements it once.
+	ownerTracked bool
+	released     bool
 	// reuseMode, fromMsg, sentSysBytes, sentToolsBytes, lastMsgBytes record continuation diagnostics for multi-prompt reused/forked logs.
 	reuseMode      string
 	fromMsg        int
@@ -880,9 +915,21 @@ type acpExchange struct {
 	result         acp.PromptResponse
 }
 
+// release decrements active-owner tracking (if registered) and releases the underlying acpConn hold idempotently.
+func (x *acpExchange) release() {
+	if x.released {
+		return
+	}
+	x.released = true
+	if x.ownerTracked {
+		x.c.untrackOwner(x.owner)
+	}
+	x.c.release()
+}
+
 // end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too, and once its answer is delivered any older idle sessions of the compacted conversation are reaped as well.
 func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
-	defer x.c.release()
+	defer x.release()
 	if !delivered || len(answer) == 0 || x.result.StopReason != acp.StopReasonEndTurn || x.role == roleCompaction || x.ephemeral {
 		if delivered && len(answer) > 0 && x.result.StopReason != acp.StopReasonEndTurn && x.role != roleCompaction && !x.ephemeral {
 			acpLogger.Warn("Antigravity turn ended without end_turn; session will not be reused", "stop_reason", x.result.StopReason)

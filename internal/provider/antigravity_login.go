@@ -22,7 +22,7 @@ var errNoTerminalSignIn = errors.New("this version of Google's agy cannot sign i
 //
 // The command is not started. Its stdio is the caller's to connect: a terminal, or pipes for TerminalSignIn.
 func (a *AntigravityACP) TerminalSignInCommand(ctx context.Context) (*exec.Cmd, error) {
-	c, err := startACP(a.path, a.agent, a.cwd)
+	c, err := startProbeACP(a.path, a.agent, a.cwd)
 	if err != nil {
 		return nil, err
 	}
