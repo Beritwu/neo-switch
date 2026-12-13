@@ -622,33 +622,49 @@ func parseAnswer(raw string) ([]*genai.Part, bool, error) {
 
 // answerParseDetail reports why parseAnswer marked a response inexact or accepted stray closing punctuation / repaired array tails, for once-per-turn session-reuse diagnostics.
 type answerParseDetail struct {
-	exact         bool
-	inexactReason string
-	plainProse    bool
-	extraBraces   int
-	extraClosing  string
-	repairedTail  string
-	trailingBytes int
-	trailingKind  string
-	envelopeKind  string
+	exact          bool
+	inexactReason  string
+	plainProse     bool
+	noEnvelopeKind string
+	extraBraces    int
+	extraClosing   string
+	repairedTail   string
+	trailingBytes  int
+	trailingKind   string
+	envelopeKind   string
 }
 
-// isPlainProseNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope, excluding fenced blocks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment that may represent an unexecuted tool call or leaked envelope.
-func isPlainProseNoEnvelope(raw string) bool {
+// classifyNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope and returns a static, content-free classification explaining why it was accepted or rejected, excluding fenced blocks, leading backticks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment.
+func classifyNoEnvelope(raw string) (bool, string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return false
+		return false, "empty"
+	}
+	if strings.HasPrefix(trimmed, "```") {
+		return false, "starts_with_fence"
 	}
 	switch trimmed[0] {
-	case '{', '`', '[', '"':
-		return false
+	case '{':
+		return false, "starts_with_brace"
+	case '`':
+		return false, "starts_with_backtick"
+	case '[':
+		return false, "starts_with_bracket"
+	case '"':
+		return false, "starts_with_quote"
 	}
 	for i := strings.IndexByte(trimmed, '{'); i >= 0; i = nextByte(trimmed, i, '{') {
 		if toolEnvelopeStart.MatchString(trimmed[i:]) {
-			return false
+			return false, "embedded_envelope"
 		}
 	}
-	return true
+	return true, "plain_prose"
+}
+
+// isPlainProseNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope.
+func isPlainProseNoEnvelope(raw string) bool {
+	ok, _ := classifyNoEnvelope(raw)
+	return ok
 }
 
 var (
@@ -777,8 +793,8 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 		}
 	}
 	if len(envelopes) == 0 {
-		acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text")
-		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope", plainProse: isPlainProseNoEnvelope(raw)}, nil
+		plainProse, noEnvelopeKind := classifyNoEnvelope(raw)
+		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope", plainProse: plainProse, noEnvelopeKind: noEnvelopeKind}, nil
 	}
 	if len(envelopes) == 1 && !complete && len(envelopes[0].ToolUse) == 0 && len(envelopes[0].ToolUses) == 0 && textEnvelopePrefix.MatchString(clean) {
 		if toolKeyAfterText.MatchString(clean) || toolUseStart.MatchString(trailing) {
@@ -1357,6 +1373,7 @@ type envelopeDecoder struct {
 	exact            bool
 	inexactReason    string
 	plainProse       bool
+	noEnvelopeKind   string
 	streamedMismatch bool
 	extraBraces      int
 	extraClosing     string
@@ -1505,7 +1522,7 @@ func decodeJSONStringBody(body string) (string, error) {
 // finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope matching any text already streamed to Claude Code.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
 	parts, detail, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
-	d.answer, d.exact, d.inexactReason, d.plainProse = parts, detail.exact, detail.inexactReason, detail.plainProse
+	d.answer, d.exact, d.inexactReason, d.plainProse, d.noEnvelopeKind = parts, detail.exact, detail.inexactReason, detail.plainProse, detail.noEnvelopeKind
 	d.streamedMismatch = false
 	d.extraBraces, d.extraClosing, d.repairedTail, d.trailingBytes, d.trailingKind, d.envelopeKind = detail.extraBraces, detail.extraClosing, detail.repairedTail, detail.trailingBytes, detail.trailingKind, detail.envelopeKind
 	if err != nil || d.emitted.Len() == 0 {

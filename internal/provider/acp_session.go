@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"hash"
+	"hash/fnv"
 	"slices"
 	"strconv"
 	"strings"
@@ -105,12 +106,14 @@ type acpSession struct {
 	auxiliary bool
 	// key is the conversation the session holds, its last answer included (historyKey).
 	key string
-	// msgCount is the number of messages hashed into key, and tailKeys[d-1] holds the prefix key d messages earlier (1 <= d <= maxCompactionSkip, never including the empty prefix), enabling compaction to reuse an idle session when Claude Code keeps a trailing preservedSegment verbatim.
-	msgCount int
-	tailKeys []string
-	// branch is, for a background session, the main history it continued last, which its next request extends.
-	branch    string
-	idleSince time.Time
+	// msgCount is the number of messages hashed into key, tailKeys[d-1] holds the prefix key d messages earlier (1 <= d <= maxCompactionSkip, never including the empty prefix) for compaction reuse, and prefixHashes holds a compact 64-bit hash of every prefix key 0..msgCount for privacy-safe key_mismatch divergence diagnostics.
+	msgCount     int
+	tailKeys     []string
+	prefixHashes []uint64
+	// branch is, for a background session, the main history it continued last, which its next request extends; branchMsgs is the number of messages hashed into branch.
+	branch     string
+	branchMsgs int
+	idleSince  time.Time
 	// forking counts in-flight session/fork RPCs cloning this idle session; guarded by c.mu so the source is neither claimed, mutated, expired, nor evicted while being cloned.
 	forking int
 
@@ -236,7 +239,13 @@ func textKey(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// recordHistoryKeys saves the conversation's terminal key plus up to maxCompactionSkip non-empty trailing prefix keys on s.
+func shortPrefixHash(key string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	return h.Sum64()
+}
+
+// recordHistoryKeys saves the conversation's terminal key, compact per-prefix hashes for key_mismatch diagnostics, and up to maxCompactionSkip non-empty trailing prefix keys on s.
 func recordHistoryKeys(s *acpSession, fullKeys []string) {
 	if len(fullKeys) == 0 {
 		return
@@ -244,6 +253,11 @@ func recordHistoryKeys(s *acpSession, fullKeys []string) {
 	n := len(fullKeys) - 1
 	s.key = fullKeys[n]
 	s.msgCount = n
+	ph := make([]uint64, len(fullKeys))
+	for i, k := range fullKeys {
+		ph[i] = shortPrefixHash(k)
+	}
+	s.prefixHashes = ph
 	nTail := min(maxCompactionSkip, max(0, n-1))
 	if nTail == 0 {
 		s.tailKeys = nil
@@ -276,15 +290,57 @@ type keyMismatchDetail struct {
 	ownerIdle        int
 	ownerMaxMsgs     int
 	ownerEmptyBranch bool
+	ownerBranchMsgs  int
+	commonPrefix     int
+	diffRole         string
+	parentIdleMsgs   int
+}
+
+// parentOwnerFor returns the parent main or subagent owner string for a background/auxiliary owner, or "".
+func parentOwnerFor(owner string) string {
+	if owner == "" {
+		return ""
+	}
+	parts := strings.Split(owner, "\x00")
+	if len(parts) == 5 && parts[1] == "agent" && (parts[3] == "auxiliary" || parts[3] == "side_reply") {
+		return parts[0] + "\x00agent\x00" + parts[2]
+	}
+	if len(parts) == 3 && parts[1] != "agent" && parts[1] != "main" {
+		return parts[0] + "\x00main"
+	}
+	return ""
+}
+
+func contentRoles(contents []*genai.Content) []byte {
+	if len(contents) == 0 {
+		return nil
+	}
+	roles := make([]byte, len(contents))
+	for i, c := range contents {
+		if c == nil {
+			continue
+		}
+		switch c.Role {
+		case genai.RoleUser:
+			roles[i] = 'u'
+		case genai.RoleModel:
+			roles[i] = 'm'
+		}
+	}
+	return roles
 }
 
 // claim removes and returns the idle session a request may continue, with how many of the request's messages it holds already, how many trailing messages in the session lie past that point (non-zero only for roleCompaction prefix matches), and when none matches, a short reason for logs; nil when there is none. keys are the request's historyKeys. Sessions idle for longer than acpIdleTimeout are closed on the way.
 func (c *acpConn) claim(keys []string, role acpRole, owner, model string) (*acpSession, int, int, string) {
-	s, from, skip, miss, _ := c.claimWithDetail(keys, role, owner, model)
+	s, from, skip, miss, _ := c.claimWithRoles(keys, nil, role, owner, model)
 	return s, from, skip, miss
 }
 
 func (c *acpConn) claimWithDetail(keys []string, role acpRole, owner, model string) (*acpSession, int, int, string, keyMismatchDetail) {
+	return c.claimWithRoles(keys, nil, role, owner, model)
+}
+
+func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, owner, model string) (*acpSession, int, int, string, keyMismatchDetail) {
 	c.mu.Lock()
 	var expired []*acpSession
 	defer func() {
@@ -417,11 +473,72 @@ func (c *acpConn) claimWithDetail(keys []string, role acpRole, owner, model stri
 	}
 	switch {
 	case sameOwnerModel:
+		reqHashes := make([]uint64, held+1)
+		for i := 0; i <= held; i++ {
+			reqHashes[i] = shortPrefixHash(keys[i])
+		}
+		commonPrefix := -1
+		ownerBranchMsgs := 0
+		bestSessionCap := 0
+		var bestIdleSince time.Time
+		for _, s := range c.idle {
+			if !matchesRole(s) || s.model != model || len(s.prefixHashes) == 0 {
+				continue
+			}
+			sessCap := s.msgCount
+			if role == roleOther && s.branch != "" {
+				sessCap = min(s.branchMsgs, s.msgCount)
+			}
+			if sessCap >= len(s.prefixHashes) {
+				sessCap = len(s.prefixHashes) - 1
+			}
+			limit := min(held, sessCap)
+			cp := 0
+			for m := 1; m <= limit; m++ {
+				if s.prefixHashes[m] != reqHashes[m] {
+					break
+				}
+				cp = m
+			}
+			if commonPrefix < 0 || cp > commonPrefix ||
+				(cp == commonPrefix && s.branchMsgs > ownerBranchMsgs) ||
+				(cp == commonPrefix && s.branchMsgs == ownerBranchMsgs && s.idleSince.After(bestIdleSince)) {
+				commonPrefix = cp
+				ownerBranchMsgs = s.branchMsgs
+				bestSessionCap = sessCap
+				bestIdleSince = s.idleSince
+			}
+		}
+		diffRole := ""
+		if commonPrefix >= 0 {
+			if commonPrefix == held && held < bestSessionCap {
+				diffRole = "shorter"
+			} else if commonPrefix < len(reqRoles) {
+				switch reqRoles[commonPrefix] {
+				case 'u':
+					diffRole = "user"
+				case 'm':
+					diffRole = "model"
+				}
+			}
+		}
+		parentIdleMsgs := 0
+		if parent := parentOwnerFor(owner); parent != "" {
+			for _, s := range c.idle {
+				if s.owner == parent && s.msgCount > parentIdleMsgs {
+					parentIdleMsgs = s.msgCount
+				}
+			}
+		}
 		return nil, 0, 0, "key_mismatch", keyMismatchDetail{
 			reqMsgs:          len(keys) - 1,
 			ownerIdle:        ownerIdle,
 			ownerMaxMsgs:     ownerMaxMsgs,
 			ownerEmptyBranch: role == roleOther && !ownerNonEmptyBranch,
+			ownerBranchMsgs:  ownerBranchMsgs,
+			commonPrefix:     commonPrefix,
+			diffRole:         diffRole,
+			parentIdleMsgs:   parentIdleMsgs,
 		}
 	case sameOwnerOtherModel:
 		return nil, 0, 0, "model_mismatch", keyMismatchDetail{}
@@ -749,11 +866,18 @@ type acpExchange struct {
 	// model is the model the request asked for (modelFor).
 	model string
 	// branch is the main history a background session continues from, when it started from it or caught up with it for this request; "" when it continued its own exchange.
-	branch string
+	branch     string
+	branchMsgs int
 	// reuseMiss records why continuation did not reuse an idle session, for multi-prompt new_session logs.
 	reuseMiss  string
 	missDetail keyMismatchDetail
-	result     acp.PromptResponse
+	// reuseMode, fromMsg, sentSysBytes, sentToolsBytes, lastMsgBytes record continuation diagnostics for multi-prompt reused/forked logs.
+	reuseMode      string
+	fromMsg        int
+	sentSysBytes   int
+	sentToolsBytes int
+	lastMsgBytes   int
+	result         acp.PromptResponse
 }
 
 // end releases the connection. The session is kept for the conversation's next request only when answer is exactly the model turn Claude Code received and will send back; otherwise it is closed, since the next request could not match it, or would build on an answer Claude Code never saw. A compaction's session is closed too, and once its answer is delivered any older idle sessions of the compacted conversation are reaped as well.
@@ -775,6 +899,7 @@ func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 	recordHistoryKeys(s, fullKeys)
 	if x.branch != "" {
 		s.branch = x.branch
+		s.branchMsgs = x.branchMsgs
 	}
 	x.c.keepSession(s)
 }

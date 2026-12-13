@@ -178,6 +178,13 @@ func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic
 	if len(reviewTools) == 0 {
 		return failClosed, ""
 	}
+	if ctxErr := parentCtx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			safeguardLogger.Warn("Auto Mode safeguard classifier timed out", "elapsed", time.Duration(0), "tools", len(reviewTools), "prompt_bytes", 0)
+			return nil, "timeout"
+		}
+		return nil, "error"
+	}
 	system, prompt := buildSafeguardPromptWithTools(req, sg, toolsJSON)
 	started := time.Now()
 	judgeCtx, cancel := context.WithTimeout(parentCtx, safeguardTimeout)
@@ -215,6 +222,9 @@ func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic
 		res = <-done
 	}
 	if res.err != nil {
+		if errors.Is(parentCtx.Err(), context.Canceled) {
+			return nil, "error"
+		}
 		elapsed := time.Since(started).Round(time.Millisecond)
 		if errors.Is(res.err, context.DeadlineExceeded) || errors.Is(judgeCtx.Err(), context.DeadlineExceeded) {
 			safeguardLogger.Warn("Auto Mode safeguard classifier timed out", "elapsed", elapsed, "tools", len(reviewTools), "prompt_bytes", len(prompt))

@@ -24,10 +24,17 @@ latest_cached() {
 }
 if [ "${1:-}" = "--cached" ]; then
 	shift
+	latest=$(latest_cached)
 	if [ -f "$bin" ] && [ -x "$bin" ]; then
+		if [ -n "$latest" ] && [ "$latest" != "$bin" ]; then
+			latest_ver=$("$latest" version 2>/dev/null | cut -d' ' -f2 || true)
+			bin_ver=$("$bin" version 2>/dev/null | cut -d' ' -f2 || true)
+			if [ -n "$latest_ver" ] && [ -n "$bin_ver" ] && "$latest" is-newer "$latest_ver" "$bin_ver" 2>/dev/null; then
+				exec "$latest" "$@"
+			fi
+		fi
 		exec "$bin" "$@"
 	fi
-	latest=$(latest_cached)
 	if [ -n "$latest" ]; then
 		exec "$latest" "$@"
 	fi
@@ -61,6 +68,16 @@ if [ "${1:-}" = "--ready" ]; then
 fi
 if current; then
 	exec "$bin" "$@"
+fi
+# An older installed plugin whose binary was pruned after an update delegates passive attach to the newer cached release instead of rebuilding itself on /clear or resume. Local git checkouts and explicit user commands (e.g. /neoswitch:on for rollbacks) still build their own source.
+if [ "${1:-}" = "attach" ] && [ ! -e "$root/.git" ]; then
+	latest=$(latest_cached)
+	if [ -n "$latest" ]; then
+		latest_ver=$("$latest" version 2>/dev/null | cut -d' ' -f2 || true)
+		if [ -n "$latest_ver" ] && "$latest" is-newer "$latest_ver" "$version" 2>/dev/null; then
+			exec "$latest" "$@"
+		fi
+	fi
 fi
 preparing="NeoSwitch: getting ready after an install or update; this can take up to a minute."
 # removal is where the README says how to turn NeoSwitch off or remove it by hand.
@@ -113,7 +130,7 @@ if builds; then
 	echo "$preparing" >&2
 	# The version names the plugin's source: the release it follows plus the plugin directory, which Claude Code names after the installed version or commit.
 	plugin_dir=$(printf '%s' "$(basename "$root")" | tr -c 'A-Za-z0-9._-' '_')
-	if (cd "$root" && go build -trimpath -ldflags "-X main.version=$version+source.$plugin_dir" -o "$bin.tmp" ./cmd/neoswitch) >&2; then
+	if (cd "$root" && go build -trimpath -ldflags "-s -w -X main.version=$version+source.$plugin_dir" -o "$bin.tmp" ./cmd/neoswitch) >&2; then
 		rm -f "$build_failed"
 		mv "$bin.tmp" "$bin"
 		prune "$bin"
