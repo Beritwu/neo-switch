@@ -695,3 +695,66 @@ func TestSchemaRepairExtraBracketAndInputFirstMultiEditMissingBracket(t *testing
 		t.Fatalf("detected=%v, want [Write Edit]", detected)
 	}
 }
+
+func TestPlanMultiToolSchemaRepair(t *testing.T) {
+	shapes := map[string]toolShape{
+		"Read":  {types: map[string]string{"file_path": "string"}, required: []string{"file_path"}},
+		"Write": {types: map[string]string{"file_path": "string", "content": "string"}, required: []string{"file_path", "content"}},
+		"Bash":  {types: map[string]string{"command": "string", "description": "string"}, required: []string{"command"}},
+		"Edit":  {types: map[string]string{"file_path": "string", "old_string": "string", "new_string": "string"}, required: []string{"file_path", "old_string", "new_string"}},
+	}
+	allowed := map[string]struct{}{"Read": {}, "Write": {}, "Bash": {}, "Edit": {}, "Ping": {}}
+	malformedCall := &malformedToolUseError{cause: errors.New("invalid character")}
+
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		wantCalls   int
+		wantSplits  int
+		wantEscaped int
+	}{
+		{
+			"Read + Write with stray quotes",
+			`{"tool_uses":[{"name":"Read","input":{"file_path":"a.go"}},{"name":"Write","input":{"file_path":"b.md","content":"say "hi" and "bye""}}]}`,
+			2, 1, 4,
+		},
+		{
+			"Bash + Write + Edit",
+			`{"tool_uses":[{"name":"Bash","input":{"description":"run","command":"echo "ok""}},{"name":"Write","input":{"file_path":"b.md","content":"say "hi""}},{"name":"Edit","input":{"file_path":"c.go","old_string":"a","new_string":""b""}}]}]}`,
+			3, 2, 6,
+		},
+		{
+			"zero-param Ping + Write",
+			`{"tool_uses":[{"name":"Ping","input":{}},{"name":"Write","input":{"file_path":"b.md","content":"say "hi""}}]}`,
+			2, 1, 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, reason, multiReason, ok := escapeStrayQuotesBySchemaDetail(tc.raw, malformedCall, shapes); ok || reason != "multiple tool calls in tool_uses" || multiReason != "non-edit tool" {
+				t.Fatalf("deterministic repair should reject non-edit batch: ok=%v reason=%q multiReason=%q", ok, reason, multiReason)
+			}
+			cand, ok := planMultiToolSchemaRepair(tc.raw, malformedCall, shapes, allowed)
+			if !ok || cand.calls != tc.wantCalls || len(cand.splitOffsets) != tc.wantSplits || cand.escaped != tc.wantEscaped {
+				t.Fatalf("planMultiToolSchemaRepair: ok=%v calls=%d splits=%d escaped=%d", ok, cand.calls, len(cand.splitOffsets), cand.escaped)
+			}
+			for _, off := range cand.splitOffsets {
+				if off < 0 || off >= len(cand.clean) || cand.clean[off] != ',' {
+					t.Fatalf("split offset %d does not point to comma in %q", off, cand.clean)
+				}
+			}
+			parts, detail, err := parseAnswerDetail(cand.patched)
+			if err != nil || !detail.exact || len(parts) != tc.wantCalls {
+				t.Fatalf("parseAnswerDetail(patched): parts=%d exact=%v err=%v", len(parts), detail.exact, err)
+			}
+		})
+	}
+
+	unoffered := `{"tool_uses":[{"name":"Read","input":{"file_path":"a.go"}},{"name":"Unknown","input":{"file_path":"b.go"}}]}`
+	if _, ok := planMultiToolSchemaRepair(unoffered, malformedCall, shapes, allowed); ok {
+		t.Fatal("expected unoffered tool in multi-tool candidate to be rejected")
+	}
+	multilinePath := "{\"tool_uses\":[{\"name\":\"Read\",\"input\":{\"file_path\":\"a.go\"}},{\"name\":\"Write\",\"input\":{\"file_path\":\"a.go\"\nline2\",\"content\":\"hi\"}}]}"
+	if _, ok := planMultiToolSchemaRepair(multilinePath, malformedCall, shapes, allowed); ok {
+		t.Fatal("expected multiline file_path in multi-tool candidate to be rejected")
+	}
+}

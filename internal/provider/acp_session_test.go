@@ -1188,3 +1188,72 @@ func TestOriginRoleIsolatesAgentAuxiliaryAndSubagentCompactionReapsThem(t *testi
 		t.Fatalf("reapCompacted kept %v, want [other-agent main-sess]", kept)
 	}
 }
+
+func TestClaimWithRolesKeyMismatchDiagnostics(t *testing.T) {
+	now := time.Now()
+	orig := []*genai.Content{
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u0"}}},
+		{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "m1"}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "u2-tool-result"}}},
+		{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "m3"}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "summary-prompt"}}},
+		{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "summary-answer"}}},
+	}
+	origKeys := historyKeys(orig)
+	auxOwner := "cc1\x00agent\x00sub-1\x00auxiliary\x00summary-extraction"
+	subOwner := "cc1\x00agent\x00sub-1"
+
+	auxSess := &acpSession{owner: auxOwner, model: "m1", branch: origKeys[4], branchMsgs: 4, idleSince: now}
+	recordHistoryKeys(auxSess, origKeys)
+	titleSess := &acpSession{owner: auxOwner, model: "m1", branch: origKeys[0], branchMsgs: 0, idleSince: now.Add(time.Second)}
+	recordHistoryKeys(titleSess, historyKeys(orig[:2]))
+	parentSess := &acpSession{owner: subOwner, model: "m1", msgCount: 6, idleSince: now}
+
+	// Mid-history mutation at message 2 (user) with parent subagent idle.
+	mutated := slices.Clone(orig[:5])
+	mutated[2] = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "[Old tool result content cleared]"}}}
+	c := &acpConn{idle: []*acpSession{titleSess, auxSess, parentSess}}
+	_, _, _, miss, detail := c.claimWithRoles(historyKeys(mutated), contentRoles(mutated), roleOther, auxOwner, "m1")
+	if miss != "key_mismatch" || detail.commonPrefix != 2 || detail.diffRole != "user" || detail.ownerBranchMsgs != 4 || detail.parentIdleMsgs != 6 {
+		t.Fatalf("mid-history mismatch: miss=%q detail=%+v", miss, detail)
+	}
+
+	// Shorter request (3 messages, held=2 < branchMsgs=4, prefix 0..2 matches) reports diffRole="shorter" and parentIdleMsgs=0 when parent absent.
+	shorter := orig[:3]
+	c2 := &acpConn{idle: []*acpSession{auxSess}}
+	_, _, _, miss2, detail2 := c2.claimWithRoles(historyKeys(shorter), contentRoles(shorter), roleOther, auxOwner, "m1")
+	if miss2 != "key_mismatch" || detail2.commonPrefix != 2 || detail2.diffRole != "shorter" || detail2.parentIdleMsgs != 0 {
+		t.Fatalf("shorter request mismatch: miss=%q detail=%+v", miss2, detail2)
+	}
+}
+
+func TestForkMinimumBenefitGuardSkipsZeroSavingsFork(t *testing.T) {
+	a := newFakeACP(t, "fork-history")
+	// Main turn 1 is tiny; auxiliary extends it with two large messages (>150KB total).
+	// Fresh needs 2 prompts, forking turn 1 also needs 2 prompts -> must skip fork and use a fresh session (parent=none).
+	r1 := toolsRequest("hi", "Read")
+	r1.Origin = translate.Origin{Session: "cc1", Class: "main", Kind: "main"}
+	resp1, err := a.Generate(context.Background(), r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := strings.Repeat("m", acpPromptBudget/2+20_000)
+	rAux := translate.Request{
+		Config: r1.Config,
+		Origin: translate.Origin{Session: "cc1", Class: "auxiliary", Kind: "summary-extraction"},
+		Contents: []*genai.Content{
+			r1.Contents[0],
+			{Role: genai.RoleModel, Parts: resp1.Candidates[0].Content.Parts},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: chunk}}},
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ok"}}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: chunk}}},
+		},
+	}
+	respAux, err := a.Generate(context.Background(), rAux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := generatedText(t, respAux); !strings.Contains(got, "parent=none") {
+		t.Fatalf("expected zero-savings multi-prompt fork to be skipped (parent=none), got %q", got)
+	}
+}

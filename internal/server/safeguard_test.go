@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -507,5 +508,46 @@ func TestParseSafeguardVerdictsStrayBackslashFallback(t *testing.T) {
 	badQuote := `{"verdicts":{"0":{"flagged":false,"explanation":"ran "rm -rf" safely"}}}`
 	if _, err := parseSafeguardVerdicts(badQuote, tools); err == nil {
 		t.Fatal("expected unescaped quote in safeguard verdict to fail closed")
+	}
+}
+
+func TestSafeguardsClientCancelQuietAndShortCircuit(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLogger := safeguardLogger
+	safeguardLogger = slog.New(slog.NewTextHandler(&logBuf, nil))
+	defer func() { safeguardLogger = prevLogger }()
+
+	sg := anthropic.SafeguardRequest{Type: safeguardDangerousToolUse}
+	req := anthropic.MessagesRequest{Safeguards: []anthropic.SafeguardRequest{sg}}
+	tools := []safeguardTool{{ID: "t1", Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)}}
+
+	// 1. Pre-canceled parentCtx returns unavailable/error without calling judge or logging WARN.
+	called := false
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	_, reason := runSafeguardJudge(preCtx, &safeguardBackend{judgeFn: func(_ context.Context, _, _ string) (string, error) {
+		called = true
+		return "", nil
+	}}, req, sg, tools, nil)
+	if called || reason != "error" || logBuf.Len() != 0 {
+		t.Fatalf("pre-canceled: called=%v reason=%q log=%q", called, reason, logBuf.String())
+	}
+
+	// 2. Mid-flight client cancellation suppresses WARN.
+	midCtx, midCancel := context.WithCancel(context.Background())
+	_, reason = runSafeguardJudge(midCtx, &safeguardBackend{judgeFn: func(ctx context.Context, _, _ string) (string, error) {
+		midCancel()
+		return "", ctx.Err()
+	}}, req, sg, tools, nil)
+	if reason != "error" || logBuf.Len() != 0 {
+		t.Fatalf("mid-flight client cancel: reason=%q log=%q", reason, logBuf.String())
+	}
+
+	// 3. Internal backend context.Canceled while parentCtx is still live MUST still log WARN.
+	_, reason = runSafeguardJudge(context.Background(), &safeguardBackend{judgeFn: func(_ context.Context, _, _ string) (string, error) {
+		return "", context.Canceled
+	}}, req, sg, tools, nil)
+	if reason != "error" || !strings.Contains(logBuf.String(), "Auto Mode safeguard classifier failed") {
+		t.Fatalf("internal backend cancel: reason=%q log=%q", reason, logBuf.String())
 	}
 }

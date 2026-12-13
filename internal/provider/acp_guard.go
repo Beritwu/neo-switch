@@ -139,8 +139,8 @@ func installToolGuard(workspace string) error {
 		return err
 	}
 	pruneOlder(records, guardRecordAge, "")
-	// Keep the current hook binary, any binary modified within 15 minutes (longer than handover's 10-minute drain), and at most 2 older extras within 30 days so repeated upgrades do not accumulate gigabytes of copies.
-	pruneHookBinaries(filepath.Join(agents, "bin"), name, 2, 15*time.Minute, 30*24*time.Hour)
+	// Keep the current hook binary, any binary modified within 15 minutes (longer than handover's 10-minute drain), and at most 1 older extra within 30 days (covering the immediate predecessor during handover drains without accumulating copies).
+	pruneHookBinaries(filepath.Join(agents, "bin"), name, 1, 15*time.Minute, 30*24*time.Hour)
 	return nil
 }
 

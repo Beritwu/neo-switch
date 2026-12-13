@@ -154,3 +154,107 @@ func TestLauncherFailsOtherCommandsWithoutNeoSwitch(t *testing.T) {
 		t.Fatalf("err %v, stdout %q, stderr %q", err, stdout, stderr)
 	}
 }
+
+func TestLauncherAttachDelegatesToStrictlyNewerCachedBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the plugin's launcher is a POSIX shell script")
+	}
+	newCacheWithNewerStub := func(t *testing.T, ver string) (string, string) {
+		t.Helper()
+		cache := t.TempDir()
+		dir := filepath.Join(cache, "neoswitch")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stub := "#!/bin/sh\ncase $1 in\nversion) echo 'neoswitch " + ver + "' ;;\nis-newer) [ \"$2\" = \"" + ver + "\" ] && [ \"$3\" != \"" + ver + "\" ] ;;\n*) echo \"newer ran: $*\" ;;\nesac\n"
+		p := filepath.Join(dir, "neoswitch-newer")
+		if err := os.WriteFile(p, []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return cache, p
+	}
+
+	setupPlugin := func(t *testing.T, ver string, withGitFile bool) (string, func(cache string, args ...string) (string, string, error)) {
+		t.Helper()
+		root := t.TempDir()
+		for _, dir := range []string{"plugin", "cmd", "internal"} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, name := range []string{"neoswitch.sh", "session-start.sh", "session-common.sh"} {
+			script, err := os.ReadFile(filepath.Join("..", "..", "plugin", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "plugin", name), script, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, "VERSION"), []byte(ver+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if withGitFile {
+			if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: /tmp/fake\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fakeBin := t.TempDir()
+		for _, tool := range []string{"sh", "cat", "sed", "tr", "cksum", "cut", "find", "uname", "mktemp", "rm", "mkdir", "mv", "basename", "dirname", "awk", "chmod", "head", "tail", "date", "grep", "sha256sum", "shasum"} {
+			if path, err := exec.LookPath(tool); err == nil {
+				_ = os.Symlink(path, filepath.Join(fakeBin, tool))
+			}
+		}
+		// Both go and curl fail loudly if invoked, proving attach delegated cleanly without rebuilding.
+		_ = os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\necho 'go-was-invoked' >&2; exit 1\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(fakeBin, "curl"), []byte("#!/bin/sh\necho 'curl-was-invoked' >&2; exit 22\n"), 0o755)
+		state := t.TempDir()
+		return root, func(cache string, args ...string) (string, string, error) {
+			cmd := exec.Command(filepath.Join(root, "plugin", "neoswitch.sh"), args...)
+			cmd.Env = []string{"PATH=" + fakeBin, "HOME=" + t.TempDir(), "XDG_CACHE_HOME=" + cache, "NEOSWITCH_STATE_DIR=" + state}
+			var out, errOut strings.Builder
+			cmd.Stdout, cmd.Stderr = &out, &errOut
+			err := cmd.Run()
+			return out.String(), errOut.String(), err
+		}
+	}
+
+	// 1. Passive attach in an older installed plugin silently delegates to strictly newer cached release without calling go/curl.
+	_, runOld := setupPlugin(t, "0.4.28", false)
+	cache, _ := newCacheWithNewerStub(t, "v0.4.32")
+	stdout, stderr, err := runOld(cache, "attach", "--pid", "42")
+	if err != nil || !strings.Contains(stdout, "newer ran: attach --pid 42") || stderr != "" {
+		t.Fatalf("attach delegation: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+
+	// 2. Explicit user command (on) does NOT silently delegate so intentional rollbacks still build/download their own version.
+	_, stderrOn, _ := runOld(cache, "on", "/proj")
+	if !strings.Contains(stderrOn, "go-was-invoked") {
+		t.Fatalf("explicit command should still attempt own build for rollback: stderr=%q", stderrOn)
+	}
+
+	// 3. A git worktree (.git regular file) disables attach delegation so local dev trees build their own source.
+	_, runWorktree := setupPlugin(t, "0.4.28", true)
+	_, stderrWT, _ := runWorktree(cache, "attach", "--pid", "42")
+	if !strings.Contains(stderrWT, "go-was-invoked") {
+		t.Fatalf("worktree attach should build own source: stderr=%q", stderrWT)
+	}
+
+	// 4. --cached prefers a strictly newer cached binary over an older $bin.
+	root, runOld2 := setupPlugin(t, "0.4.28", false)
+	cache2, _ := newCacheWithNewerStub(t, "v0.4.32")
+	// Compute $bin path the same way neoswitch.sh does and place an older v0.4.28 stub there.
+	outCksum, err := exec.Command("sh", "-c", "printf '%s' \"$1\" | cksum | cut -d' ' -f1", "_", root).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBin := filepath.Join(cache2, "neoswitch", "neoswitch-"+strings.TrimSpace(string(outCksum)))
+	oldStub := "#!/bin/sh\ncase $1 in version) echo 'neoswitch v0.4.28' ;; is-newer) exit 1 ;; *) echo 'older bin ran' ;; esac\n"
+	if err := os.WriteFile(oldBin, []byte(oldStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdoutC, stderrC, err := runOld2(cache2, "--cached", "label")
+	if err != nil || !strings.Contains(stdoutC, "newer ran: label") || stderrC != "" {
+		t.Fatalf("--cached prefer newer: stdout=%q stderr=%q err=%v", stdoutC, stderrC, err)
+	}
+}

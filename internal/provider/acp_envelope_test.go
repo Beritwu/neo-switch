@@ -818,6 +818,29 @@ func TestIsPlainProseNoEnvelope(t *testing.T) {
 	}
 }
 
+func TestClassifyNoEnvelope(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantOK   bool
+		wantKind string
+	}{
+		{"", false, "empty"},
+		{"```json\n{\"text\":\"hi\"}\n```", false, "starts_with_fence"},
+		{"`acp_session.go` was updated.", false, "starts_with_backtick"},
+		{`{broken`, false, "starts_with_brace"},
+		{`[{"name":"Read"}]`, false, "starts_with_bracket"},
+		{`"quoted"`, false, "starts_with_quote"},
+		{`Done. {"tool_use":{"name":"Read","input":{}}}`, false, "embedded_envelope"},
+		{"Plain answer.", true, "plain_prose"},
+	}
+	for _, tc := range cases {
+		ok, kind := classifyNoEnvelope(tc.raw)
+		if ok != tc.wantOK || kind != tc.wantKind {
+			t.Fatalf("classifyNoEnvelope(%q) = (%v, %q), want (%v, %q)", tc.raw, ok, kind, tc.wantOK, tc.wantKind)
+		}
+	}
+}
+
 func TestACPPlainProseSingleTurnKeepAndCrossCounterCap(t *testing.T) {
 	t.Run("single plain prose keeps session and sends reminder then resets", func(t *testing.T) {
 		a := newFakeACP(t, "plain-prose-reuse")

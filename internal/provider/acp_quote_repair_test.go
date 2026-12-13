@@ -169,3 +169,86 @@ func TestACPTaggedQuoteRepairSkipsLargeRewriteWhenDeadlineTight(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildBoundaryVerifyWindowsAndParseVerdict(t *testing.T) {
+	clean := `{"tool_uses":[{"name":"Read","input":{"file_path":"«B1»_中文.go"}},{"name":"Write","input":{"file_path":"b.md","content":"hi"}}]}`
+	off := strings.Index(clean, `,{"name":"Write"`)
+	windows := buildBoundaryVerifyWindows(clean, []int{off})
+	if !strings.Contains(windows, "<boundary id=\"1\">") || !strings.Contains(windows, "«NB1»,{") {
+		t.Fatalf("unexpected boundary window: %q", windows)
+	}
+	if !parseBoundaryVerifyVerdict("```json\n{\"valid_boundaries\":[2,1]}\n```", 2) {
+		t.Fatal("expected fenced [2,1] verdict to pass for 2 boundaries")
+	}
+	for _, bad := range []string{
+		`{"valid_boundaries":[]}`,
+		`{"valid_boundaries":[1]}`,
+		`{"valid_boundaries":[1,3]}`,
+		`{"valid_boundaries":[0,1]}`,
+		`not json`,
+	} {
+		if parseBoundaryVerifyVerdict(bad, 2) {
+			t.Fatalf("expected %q to fail closed for 2 boundaries", bad)
+		}
+	}
+}
+
+func TestACPMultiToolBoundaryVerifiedRepair(t *testing.T) {
+	toolConfig := &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{
+			{Name: "Read", ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"file_path": map[string]any{"type": "string"}}, "required": []any{"file_path"}}},
+			{Name: "Write", ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"file_path": map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}}, "required": []any{"file_path", "content"}}},
+			{Name: "Bash", ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}}, "required": []any{"command"}}},
+		}}},
+	}
+	t.Run("accepts verified Read+Write in one round and preserves main session", func(t *testing.T) {
+		a := newFakeACP(t, "tool-malformed-multitool-ok")
+		req1 := textRequest("read and write")
+		req1.Config = toolConfig
+		resp1, err := a.Generate(context.Background(), req1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts1 := resp1.Candidates[0].Content.Parts
+		if len(parts1) != 2 || parts1[0].FunctionCall.Name != "Read" || parts1[1].FunctionCall.Name != "Write" {
+			t.Fatalf("parts1=%#v, want [Read Write]", parts1)
+		}
+		content, _ := parts1[1].FunctionCall.Args["content"].(string)
+		if strings.Count(content, `"q"`) != 8 {
+			t.Fatalf("expected 8 escaped quote clusters in Write content, got %d", strings.Count(content, `"q"`))
+		}
+		req2 := translate.Request{
+			Config: toolConfig,
+			Contents: []*genai.Content{
+				req1.Contents[0],
+				{Role: genai.RoleModel, Parts: parts1},
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: parts1[0].FunctionCall.ID, Name: "Read", Response: map[string]any{"output": "ok"}}},
+					{FunctionResponse: &genai.FunctionResponse{ID: parts1[1].FunctionCall.ID, Name: "Write", Response: map[string]any{"output": "ok"}}},
+				}},
+			},
+		}
+		resp2, err := a.Generate(context.Background(), req2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(generatedText(t, resp2))
+		if len(fields) != 2 || fields[1] != "2" {
+			t.Fatalf("turn2=%q, want '<sid> 2'", generatedText(t, resp2))
+		}
+	})
+
+	t.Run("rejects unconfirmed Write+Bash injection and never runs Bash", func(t *testing.T) {
+		a := newFakeACP(t, "tool-malformed-multitool-reject")
+		req := textRequest("write summary")
+		req.Config = toolConfig
+		resp, err := a.Generate(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := resp.Candidates[0].Content.Parts
+		if len(parts) != 1 || parts[0].FunctionCall == nil || parts[0].FunctionCall.Name != "Write" || parts[0].FunctionCall.Args["file_path"] != "safe.md" {
+			t.Fatalf("expected fallback single Write after rejected boundary, got %#v", parts)
+		}
+	})
+}

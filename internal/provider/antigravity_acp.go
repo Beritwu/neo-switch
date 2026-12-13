@@ -314,6 +314,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			continued = ""
 			if x.role == roleOther && !x.ephemeral && len(req.Contents) > 0 {
 				x.branch = keys[len(req.Contents)-1]
+				x.branchMsgs = len(req.Contents) - 1
 			}
 		}
 		instructions := acpAnswerInstructions
@@ -331,14 +332,28 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				maxTokens = req.Config.MaxOutputTokens
 			}
 			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind, "has_agent", req.Origin.Agent != "", "has_tools", req.Config != nil && len(req.Config.Tools) > 0, "callable_tools", len(answerToolNames(req)), "max_tokens", maxTokens, "model", x.session.model}
-			if fresh && x.reuseMiss != "" && x.reuseMiss != "first_turn" {
-				args = append(args, "reuse_miss", x.reuseMiss)
-				if x.reuseMiss == "key_mismatch" && x.missDetail.ownerIdle > 0 {
-					args = append(args, "req_msgs", x.missDetail.reqMsgs, "owner_idle", x.missDetail.ownerIdle, "owner_max_msgs", x.missDetail.ownerMaxMsgs)
-					if x.role == roleOther {
-						args = append(args, "owner_empty_branch", x.missDetail.ownerEmptyBranch)
+			if fresh {
+				if x.reuseMiss != "" && x.reuseMiss != "first_turn" {
+					args = append(args, "reuse_miss", x.reuseMiss)
+					if x.reuseMiss == "key_mismatch" && x.missDetail.ownerIdle > 0 {
+						args = append(args, "req_msgs", x.missDetail.reqMsgs, "owner_idle", x.missDetail.ownerIdle, "owner_max_msgs", x.missDetail.ownerMaxMsgs)
+						if x.role == roleOther {
+							args = append(args, "owner_empty_branch", x.missDetail.ownerEmptyBranch, "owner_branch_msgs", x.missDetail.ownerBranchMsgs)
+						}
+						if x.missDetail.commonPrefix >= 0 {
+							args = append(args, "common_prefix", x.missDetail.commonPrefix)
+						}
+						if x.missDetail.diffRole != "" {
+							args = append(args, "diff_role", x.missDetail.diffRole)
+						}
+						args = append(args, "fork_enabled", c.sessionFork)
+						if parentOwnerFor(x.owner) != "" {
+							args = append(args, "parent_idle_msgs", x.missDetail.parentIdleMsgs)
+						}
 					}
 				}
+			} else {
+				args = append(args, "reuse_mode", x.reuseMode, "req_msgs", len(req.Contents), "from_msg", x.fromMsg, "sent_sys_bytes", x.sentSysBytes, "sent_tools_bytes", x.sentToolsBytes, "last_msg_bytes", x.lastMsgBytes)
 			}
 			acpLogger.Warn("Antigravity conversation sent in several prompts, as it is too long for one", args...)
 		}
@@ -397,6 +412,12 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 					x.session = nil
 					x.model, reqModelKind = a.requestSessionModel(c, req)
 					x.branch = ""
+					x.branchMsgs = 0
+					x.reuseMode = ""
+					x.fromMsg = 0
+					x.sentSysBytes = 0
+					x.sentToolsBytes = 0
+					x.lastMsgBytes = 0
 					x.reuseMiss = "stale_session"
 					x.missDetail = keyMismatchDetail{}
 					fresh = true
@@ -436,7 +457,9 @@ const acpProseToolUseRepair = "Your last answer put a tool call after plain text
 
 // repairToolUse recovers a malformed tool call and passes the repaired answer to onText. It returns rewroteSession=true only when it prompted x.session to rewrite the call, so callers do not penalize sessions for local schema or ephemeral tagged-quote repairs that never touched x.session. Stray quotes whose place the tool's parameters settle are escaped first, with no model (acp_schema_repair.go). For large non-truncated JSON syntax errors, it next tries fast tagged-quote disambiguation in an isolated ephemeral session (inserting only backslash bytes while preserving x.result and x.session); otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
 func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) (bool, error) {
-	if patched, escaped, reason, multiReason, ok := escapeStrayQuotesBySchemaDetail(rawAnswer, malformed, answerToolShapes(req)); ok {
+	shapes := answerToolShapes(req)
+	patched, escaped, reason, multiReason, ok := escapeStrayQuotesBySchemaDetail(rawAnswer, malformed, shapes)
+	if ok {
 		if escaped > 0 {
 			acpLogger.Warn("Antigravity left quotes unescaped in a tool call; escaped them by the tool's parameters", "bytes", len(rawAnswer), "quotes", escaped)
 		} else {
@@ -463,6 +486,17 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 			}
 		}
 		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", args...)
+	}
+	if reason == "multiple tool calls in tool_uses" && (multiReason == "non-edit tool" || multiReason == "no edit schema") && canSurgicalQuoteRepair(rawAnswer, malformed) {
+		if cand, ok := planMultiToolSchemaRepair(rawAnswer, malformed, shapes, names); ok {
+			started := time.Now()
+			if a.verifyMultiToolBoundaries(ctx, x, cand, names) {
+				acpLogger.Warn("Antigravity malformed multi-tool call repaired via schema and boundary verification", "bytes", len(rawAnswer), "calls", cand.calls, "quotes", cand.escaped, "elapsed", time.Since(started).Round(time.Millisecond))
+				onText(cand.patched)
+				return false, nil
+			}
+			acpLogger.Warn("Antigravity multi-tool boundary verification rejected schema split; checking fallback", "bytes", len(rawAnswer), "calls", cand.calls, "elapsed", time.Since(started).Round(time.Millisecond))
+		}
 	}
 	if canSurgicalQuoteRepair(rawAnswer, malformed) {
 		started := time.Now()
@@ -562,7 +596,8 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	rawSystem, rawTools := rawContext(req)
 	systemKey, toolsKey := textKey(rawSystem), textKey(rawTools)
 	curToolHashes, curToolDecls, canToolDelta := toolDeclarationSnapshot(req.Config, rawTools)
-	buildPieces := func(sess *acpSession, start int, isForked bool, skipped int) ([]acpPiece, string) {
+	reqRoles := contentRoles(req.Contents)
+	buildPieces := func(sess *acpSession, start int, isForked bool, skipped int) ([]acpPiece, string, int, int, int) {
 		continued := acpContinued
 		switch {
 		case skipped == 1:
@@ -592,11 +627,21 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		system, _ := neutralizeContext(rawSystemToSend, "")
 		toolPieces := toolPiecesForContinuation(sess.toolHashes, sess.tools, toolsKey, rawTools, curToolHashes, curToolDecls, canToolDelta)
 		pieces := contextPiecesForContinuation(system, systemAppended, toolPieces)
-		r := &promptRenderer{acceptImages: x.c.imagePrompts}
-		for _, content := range req.Contents[start:] {
-			pieces = append(pieces, r.entry(content))
+		sysBytes, toolsBytes := 0, 0
+		if system != "" && len(pieces) > 0 {
+			sysBytes = len(pieces[0].text)
 		}
-		return pieces, continued
+		for _, tp := range toolPieces {
+			toolsBytes += len(tp.text)
+		}
+		r := &promptRenderer{acceptImages: x.c.imagePrompts}
+		lastMsgBytes := 0
+		for _, content := range req.Contents[start:] {
+			entry := r.entry(content)
+			lastMsgBytes = len(entry.text)
+			pieces = append(pieces, entry)
+		}
+		return pieces, continued, sysBytes, toolsBytes, lastMsgBytes
 	}
 	promptCount := func(pieces []acpPiece, systemPrompted bool, continued string) int {
 		instructions := acpAnswerInstructions
@@ -605,6 +650,13 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		}
 		return len(acpPrompts(pieces, instructions, continued))
 	}
+	freshPrompts := 0
+	getFreshPrompts := func() int {
+		if freshPrompts == 0 {
+			freshPrompts = promptCount(conversationPieces(req, x.c.imagePrompts), x.c.systemPromptAppend, "")
+		}
+		return freshPrompts
+	}
 	var (
 		s          *acpSession
 		from       int
@@ -612,6 +664,11 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		miss       string
 		missDetail keyMismatchDetail
 		forked     bool
+		prePieces  []acpPiece
+		preCont    string
+		preSys     int
+		preTools   int
+		preLast    int
 	)
 	if x.role == roleCompaction && x.c.sessionFork {
 		if src, srcFrom, srcSkip, release := x.c.acquireCompactionForkSource(keys, x.owner, x.model); src != nil {
@@ -628,31 +685,43 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 					miss = "stale_session"
 				} else {
 					acpLogger.Warn("Antigravity compaction fork failed; claiming idle session instead", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
-					s, from, skipped, miss, missDetail = x.c.claimWithDetail(keys, x.role, x.owner, x.model)
+					s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
 				}
 			} else {
 				s, from, skipped, forked = clone, srcFrom, srcSkip, true
 				x.model = s.model
 			}
 		} else {
-			s, from, skipped, miss, missDetail = x.c.claimWithDetail(keys, x.role, x.owner, x.model)
+			s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
 		}
 	} else {
-		s, from, skipped, miss, missDetail = x.c.claimWithDetail(keys, x.role, x.owner, x.model)
+		s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
 	}
 	if s == nil && x.c.sessionFork {
 		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, 1); src != nil {
 			var clone *acpSession
+			var srcPieces []acpPiece
+			var srcContinued string
+			var srcSys, srcTools, srcLast int
 			var err error
+			shouldFork := false
 			func() {
 				defer release()
+				srcPieces, srcContinued, srcSys, srcTools, srcLast = buildPieces(src, srcFrom, true, 0)
+				if srcPrompts := promptCount(srcPieces, x.c.systemPromptAppend, srcContinued); srcPrompts > 1 && srcPrompts >= getFreshPrompts() {
+					return
+				}
+				shouldFork = true
 				clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
 			}()
-			if err != nil {
-				acpLogger.Warn("Antigravity session fork failed; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
-			} else {
-				s, from, skipped, forked = clone, srcFrom, 0, true
-				x.model = s.model
+			if shouldFork {
+				if err != nil {
+					acpLogger.Warn("Antigravity session fork failed; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+				} else {
+					s, from, skipped, forked = clone, srcFrom, 0, true
+					x.model = s.model
+					prePieces, preCont, preSys, preTools, preLast = srcPieces, srcContinued, srcSys, srcTools, srcLast
+				}
 			}
 		}
 	}
@@ -661,41 +730,70 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		x.missDetail = missDetail
 		return nil, ""
 	}
-	pieces, continued := buildPieces(s, from, forked, skipped)
-	if !forked && from < n-1 && skipped == 0 && x.c.sessionFork {
+	var pieces []acpPiece
+	var continued string
+	var sysBytes, toolsBytes, lastMsgBytes int
+	if prePieces != nil {
+		pieces, continued, sysBytes, toolsBytes, lastMsgBytes = prePieces, preCont, preSys, preTools, preLast
+	} else {
+		pieces, continued, sysBytes, toolsBytes, lastMsgBytes = buildPieces(s, from, forked, skipped)
+	}
+	if !forked && from < n-1 && skipped == 0 {
 		if stalePrompts := promptCount(pieces, s.systemPrompted, continued); stalePrompts > 1 {
-			if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, from); src != nil {
-				var clone *acpSession
-				var srcPieces []acpPiece
-				var srcContinued string
-				var err error
-				shouldFork := false
-				func() {
-					defer release()
-					srcPieces, srcContinued = buildPieces(src, srcFrom, true, 0)
-					if promptCount(srcPieces, x.c.systemPromptAppend, srcContinued) >= stalePrompts {
-						return
-					}
-					shouldFork = true
-					clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
-				}()
-				if shouldFork {
-					if err != nil {
-						acpLogger.Warn("Antigravity session fork failed; continuing existing branch session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
-					} else {
-						stale := s
-						go x.c.closeSessions([]*acpSession{stale})
-						s, from, forked = clone, srcFrom, true
-						x.model = s.model
-						pieces, continued = srcPieces, srcContinued
+			if x.c.sessionFork {
+				if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, from); src != nil {
+					var clone *acpSession
+					var srcPieces []acpPiece
+					var srcContinued string
+					var srcSys, srcTools, srcLast int
+					var err error
+					shouldFork := false
+					func() {
+						defer release()
+						srcPieces, srcContinued, srcSys, srcTools, srcLast = buildPieces(src, srcFrom, true, 0)
+						if promptCount(srcPieces, x.c.systemPromptAppend, srcContinued) >= stalePrompts {
+							return
+						}
+						shouldFork = true
+						clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
+					}()
+					if shouldFork {
+						if err != nil {
+							acpLogger.Warn("Antigravity session fork failed; continuing existing branch session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+						} else {
+							stale := s
+							go x.c.closeSessions([]*acpSession{stale})
+							s, from, forked = clone, srcFrom, true
+							x.model = s.model
+							pieces, continued, sysBytes, toolsBytes, lastMsgBytes = srcPieces, srcContinued, srcSys, srcTools, srcLast
+						}
 					}
 				}
+			}
+			if !forked && stalePrompts > getFreshPrompts() {
+				stale := s
+				go x.c.closeSessions([]*acpSession{stale})
+				x.reuseMiss = "stale_branch_no_savings"
+				return nil, ""
 			}
 		}
 	}
 	x.session = s
+	switch {
+	case forked:
+		x.reuseMode = "fork"
+	case from < n-1:
+		x.reuseMode = "branch"
+	default:
+		x.reuseMode = "exact"
+	}
+	x.fromMsg = from
+	x.sentSysBytes = sysBytes
+	x.sentToolsBytes = toolsBytes
+	x.lastMsgBytes = lastMsgBytes
 	if (!forked && from < n-1 && skipped == 0) || (forked && x.role == roleOther) {
 		x.branch = keys[n-1]
+		x.branchMsgs = n - 1
 	}
 	s.system, s.systemText, s.tools = systemKey, rawSystem, toolsKey
 	if canToolDelta {
@@ -855,6 +953,8 @@ func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSe
 		toolHashes:            maps.Clone(src.toolHashes),
 		msgCount:              src.msgCount,
 		tailKeys:              slices.Clone(src.tailKeys),
+		prefixHashes:          slices.Clone(src.prefixHashes),
+		branchMsgs:            src.branchMsgs,
 		consecutiveNoEnvelope: src.consecutiveNoEnvelope,
 	}
 	if err := a.configureSessionModel(forkCtx, c, s, model, kind); err != nil {

@@ -393,6 +393,19 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				a.fail(t, err)
 				return
 			}
+			if decoder.inexactReason == "no_envelope" {
+				acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text",
+					"class", req.Origin.Class,
+					"kind", req.Origin.Kind,
+					"no_envelope_kind", decoder.noEnvelopeKind,
+					"plain_prose", decoder.plainProse,
+					"system_prompted", x.session.systemPrompted,
+					"stop_reason", x.result.StopReason,
+					"streamed_mismatch", decoder.streamedMismatch,
+					"after_repair", repaired,
+					"kept_session", decoder.exact,
+				)
+			}
 			if !decoder.exact {
 				if decoder.streamedMismatch {
 					acpLogger.Warn("Antigravity repaired answer omitted streamed text; session will not be reused")
