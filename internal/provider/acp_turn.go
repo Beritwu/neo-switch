@@ -296,9 +296,10 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 	queue := newChunkQueue[acpChunk]()
 	pushText := func(text string) { queue.push(acpChunk{text: text}) }
 	type outcome struct {
-		x       *acpExchange
-		rewrote bool
-		err     error
+		x         *acpExchange
+		rewrote   bool
+		tailFixed string
+		err       error
 	}
 	done := make(chan outcome, 1)
 	go func() {
@@ -353,18 +354,19 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names}
 				decoder.emitted.WriteString(streamed)
 				go func() {
-					rewrote, err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText)
+					rewrote, tailFixed, err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText)
 					if err != nil {
 						done <- outcome{err: err}
 						return
 					}
-					done <- outcome{x: x, rewrote: rewrote}
+					done <- outcome{x: x, rewrote: rewrote, tailFixed: tailFixed}
 				}()
 				continue
 			}
 			if repaired {
 				err = secondMalformed(err)
 				if out.rewrote {
+					x.session.tailFixReminder = false
 					x.session.consecutiveRepairs++
 					if x.session.consecutiveRepairs+x.session.consecutiveNoEnvelope >= 2 {
 						decoder.exact = false
@@ -373,12 +375,15 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				} else if err == nil && decoder.exact {
 					// Local schema or ephemeral tagged-quote repair confirms the model emitted a JSON tool envelope.
 					x.session.consecutiveNoEnvelope = 0
+					x.session.tailFixReminder = decoder.repairedTail != "" || out.tailFixed != ""
 				}
 			} else if err == nil {
 				if decoder.exact {
 					x.session.consecutiveRepairs = 0
 					x.session.consecutiveNoEnvelope = 0
+					x.session.tailFixReminder = decoder.repairedTail != ""
 				} else if decoder.inexactReason == "no_envelope" && decoder.plainProse && !decoder.streamedMismatch && x.session.systemPrompted && x.result.StopReason == acp.StopReasonEndTurn {
+					x.session.tailFixReminder = false
 					x.session.consecutiveNoEnvelope++
 					if x.session.consecutiveNoEnvelope+x.session.consecutiveRepairs < 2 {
 						decoder.exact = true

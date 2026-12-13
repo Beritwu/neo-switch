@@ -88,7 +88,7 @@ func (a *AntigravityACP) runPrintCommand(ctx context.Context, name string) (json
 		if err := os.MkdirAll(a.cwd, 0o700); err != nil {
 			return nil, fmt.Errorf("prepare Antigravity workspace: %w", err)
 		}
-		if err := installToolGuard(a.cwd); err != nil {
+		if err := ensureToolGuard(a.cwd); err != nil {
 			return nil, fmt.Errorf("install Antigravity tool guard: %w", err)
 		}
 	}

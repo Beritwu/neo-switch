@@ -22,6 +22,10 @@ import (
 // version is set by the release build with -ldflags "-X main.version=<tag>".
 var version = "dev"
 
+func init() {
+	provider.SetVersion(version)
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()

@@ -257,4 +257,42 @@ func TestLauncherAttachDelegatesToStrictlyNewerCachedBinary(t *testing.T) {
 	if err != nil || !strings.Contains(stdoutC, "newer ran: label") || stderrC != "" {
 		t.Fatalf("--cached prefer newer: stdout=%q stderr=%q err=%v", stdoutC, stderrC, err)
 	}
+
+	// 5. Read-only status in an older installed plugin delegates to strictly newer cached release even when an older $bin is already on disk, and --ready status exits 0 while --ready on exits 1.
+	stdoutS, stderrS, err := runOld2(cache2, "status", "/proj")
+	if err != nil || !strings.Contains(stdoutS, "newer ran: status /proj") || stderrS != "" {
+		t.Fatalf("status delegation with existing old $bin: stdout=%q stderr=%q err=%v", stdoutS, stderrS, err)
+	}
+	if _, _, err := runOld(cache, "--ready", "status"); err != nil {
+		t.Fatalf("--ready status should succeed when newer cached release exists: %v", err)
+	}
+	if _, _, err := runOld(cache, "--ready", "on"); err == nil {
+		t.Fatal("--ready on should still require own build when $bin is absent")
+	}
+
+	// 6. Local git worktree --cached keeps its own $bin instead of letting a newer cached release override it.
+	wtRoot, runWT2 := setupPlugin(t, "0.4.28", true)
+	outWTCksum, err := exec.Command("sh", "-c", "printf '%s' \"$1\" | cksum | cut -d' ' -f1", "_", wtRoot).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtBin := filepath.Join(cache2, "neoswitch", "neoswitch-"+strings.TrimSpace(string(outWTCksum)))
+	if err := os.WriteFile(wtBin, []byte(oldStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdoutWTC, _, err := runWT2(cache2, "--cached", "label")
+	if err != nil || !strings.Contains(stdoutWTC, "older bin ran") {
+		t.Fatalf("worktree --cached should keep own $bin: stdout=%q err=%v", stdoutWTC, err)
+	}
+
+	// 7. latest_cached skips past a lexicographically earlier dev/unparsable binary to pick a valid release.
+	cacheDev, _ := newCacheWithNewerStub(t, "v0.4.32")
+	devStub := "#!/bin/sh\ncase $1 in version) echo 'neoswitch dev' ;; is-newer) exit 1 ;; *) echo 'dev bin ran' ;; esac\n"
+	if err := os.WriteFile(filepath.Join(cacheDev, "neoswitch", "neoswitch-0000000000"), []byte(devStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdoutDev, _, err := runOld(cacheDev, "status")
+	if err != nil || !strings.Contains(stdoutDev, "newer ran: status") {
+		t.Fatalf("latest_cached should prefer valid release over dev stub: stdout=%q err=%v", stdoutDev, err)
+	}
 }

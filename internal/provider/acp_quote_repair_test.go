@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
 	"google.golang.org/genai"
 
 	"github.com/yldm-ai/neo-switch/internal/translate"
@@ -251,4 +252,27 @@ func TestACPMultiToolBoundaryVerifiedRepair(t *testing.T) {
 			t.Fatalf("expected fallback single Write after rejected boundary, got %#v", parts)
 		}
 	})
+}
+
+func TestCanSurgicalQuoteRepairWithStopAndCompoundMissingOuterBrace(t *testing.T) {
+	pad := strings.Repeat("a", quoteRepairMinBytes)
+	malformed := &malformedToolUseError{cause: errors.New("invalid character")}
+
+	anchored := `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"` + pad + ` "q""}}]`
+	if !canSurgicalQuoteRepairWithStop(anchored, acp.StopReasonEndTurn, malformed) {
+		t.Fatal("expected anchored missing-outer-brace tool_uses array on end_turn to be eligible")
+	}
+	if canSurgicalQuoteRepairWithStop(anchored, acp.StopReasonMaxTokens, malformed) {
+		t.Fatal("must reject missing-outer-brace array on max_tokens")
+	}
+	if canSurgicalQuoteRepairWithStop("```json\n"+anchored, acp.StopReasonEndTurn, malformed) {
+		t.Fatal("must reject unclosed code fence")
+	}
+	if canSurgicalQuoteRepairWithStop("```json\n"+anchored+"}", acp.StopReasonEndTurn, malformed) {
+		t.Fatal("must reject unclosed code fence even when ending in }")
+	}
+	bareBracket := `{"tool_uses":[{"name":"Write","input":{"file_path":"a.md","content":"` + pad + ` {"a":1}]`
+	if canSurgicalQuoteRepairWithStop(bareBracket, acp.StopReasonEndTurn, malformed) {
+		t.Fatal("must reject truncated single-brace array literal ending in }]")
+	}
 }

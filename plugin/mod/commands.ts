@@ -125,7 +125,7 @@ async function commandEnv($: EngineInterface): Promise<Record<string, string>> {
 // run runs the plugin's CLI and shows its progress and warnings once it is done. It is one $.process.run call, not a stream: a hook gets 10 s of its own time, and the time spent reading a spawned process's stream counts, while a $ call in flight does not, so the first run after an install or update, which builds or downloads NeoSwitch, or a first sign-in, which installs agy, was cut off. Those can take minutes; ready() says so before.
 async function run($: EngineInterface, env: Record<string, string>, args: string[], input?: string): Promise<Ran> {
   const script = `${env.CLAUDE_PLUGIN_ROOT}/plugin/neoswitch.sh`
-  if (!(await ready($, env, script))) $.ui.log('NeoSwitch: getting ready after an install or update; this can take up to a minute.')
+  if (!(await ready($, env, script, args[0]))) $.ui.log('NeoSwitch: getting ready after an install or update; this can take up to a minute.')
   const ran = await $.process.run([script, ...args], {
     cwd: env.CLAUDE_PROJECT_DIR,
     env,
@@ -142,9 +142,10 @@ async function run($: EngineInterface, env: Record<string, string>, args: string
 }
 
 // ready reports whether the CLI starts at once; any problem counts as ready, so it never adds a note of its own.
-async function ready($: EngineInterface, env: Record<string, string>, script: string): Promise<boolean> {
+async function ready($: EngineInterface, env: Record<string, string>, script: string, subcommand?: string): Promise<boolean> {
   try {
-    return (await $.process.run([script, '--ready'], { cwd: env.CLAUDE_PROJECT_DIR, env, timeoutMs: 10_000 })).exitCode === 0
+    const argv = subcommand ? [script, '--ready', subcommand] : [script, '--ready']
+    return (await $.process.run(argv, { cwd: env.CLAUDE_PROJECT_DIR, env, timeoutMs: 10_000 })).exitCode === 0
   } catch {
     return true
   }

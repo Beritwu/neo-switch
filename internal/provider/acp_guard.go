@@ -19,6 +19,8 @@ import (
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/yldm-ai/neo-switch/internal/daemon"
 )
 
 // Tool guard.
@@ -35,11 +37,132 @@ const (
 	agyAllowedTool = "search_web"
 	// guardRecords is where the hook records its decisions, one file per session, relative to the workspace.
 	guardRecords = ".neoswitch/tool-decisions"
+	// guardMetaPath records the NeoSwitch release version and hook binary name currently installed in hooks.json, so an older CLI or draining daemon never downgrades a newer guard.
+	guardMetaPath = ".neoswitch/guard.json"
 	// guardRecordsFromHook is the same folder seen from the hook, which agy runs in the folder holding hooks.json.
 	guardRecordsFromHook = "../" + guardRecords
 	// guardRecordAge is how long a session's decisions are kept; sessions end long before.
 	guardRecordAge = 24 * time.Hour
 )
+
+var (
+	guardMu        sync.Mutex
+	guardVersionMu sync.RWMutex
+	guardVersion   = "dev"
+
+	hookCommandUnix = regexp.MustCompile(`^\./bin/(neoswitch-hook-[0-9a-f]{16}) agy-hook pre-tool$`)
+	hookCommandWin  = regexp.MustCompile(`^bin\\(neoswitch-hook-[0-9a-f]{16}\.exe) agy-hook pre-tool$`)
+)
+
+// SetVersion records the running NeoSwitch release version for tool-guard anti-downgrade checks.
+// Unparsable versions such as "dev" never block installing this binary's own hook.
+func SetVersion(v string) {
+	guardVersionMu.Lock()
+	guardVersion = strings.TrimSpace(v)
+	guardVersionMu.Unlock()
+}
+
+func currentGuardVersion() string {
+	guardVersionMu.RLock()
+	v := guardVersion
+	guardVersionMu.RUnlock()
+	return v
+}
+
+type guardMeta struct {
+	Version string `json:"version"`
+	Hook    string `json:"hook"`
+}
+
+// installedHookBinary parses workspace/.agents/hooks.json strictly and returns the referenced hook binary filename if it matches NeoSwitch's exact PreToolUse guard shape.
+func installedHookBinary(workspace string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(workspace, ".agents", "hooks.json"))
+	if err != nil {
+		return "", false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(data, &top) != nil || len(top) != 1 {
+		return "", false
+	}
+	rawGuard, ok := top["neoswitch-tool-guard"]
+	if !ok {
+		return "", false
+	}
+	var guardMap map[string]json.RawMessage
+	if json.Unmarshal(rawGuard, &guardMap) != nil || len(guardMap) != 1 {
+		return "", false
+	}
+	rawPre, ok := guardMap["PreToolUse"]
+	if !ok {
+		return "", false
+	}
+	var matchers []struct {
+		Matcher string `json:"matcher"`
+		Hooks   []struct {
+			Type    string `json:"type"`
+			Command string `json:"command"`
+			Timeout int    `json:"timeout"`
+		} `json:"hooks"`
+	}
+	if json.Unmarshal(rawPre, &matchers) != nil || len(matchers) != 1 || matchers[0].Matcher != "*" || len(matchers[0].Hooks) != 1 {
+		return "", false
+	}
+	h := matchers[0].Hooks[0]
+	if h.Type != "command" || h.Timeout <= 0 {
+		return "", false
+	}
+	pat := hookCommandUnix
+	if runtime.GOOS == "windows" {
+		pat = hookCommandWin
+	}
+	m := pat.FindStringSubmatch(h.Command)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// validRegularFile checks via Lstat that path is a non-empty regular file (never a symlink) and, when needExec is set on Unix, is owner-executable and not group/world-writable.
+func validRegularFile(path string, needExec bool) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return false
+	}
+	if needExec && runtime.GOOS != "windows" {
+		perm := info.Mode().Perm()
+		if perm&0o100 == 0 || perm&0o022 != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// validateInstalledGuard reports whether workspace already holds a complete, valid NeoSwitch tool guard (hooks.json, its referenced executable hook binary, and the slim agent definition).
+func validateInstalledGuard(workspace string) (string, bool) {
+	hookName, ok := installedHookBinary(workspace)
+	if !ok {
+		return "", false
+	}
+	if !validRegularFile(filepath.Join(workspace, ".agents", "bin", hookName), true) {
+		return "", false
+	}
+	if !validRegularFile(filepath.Join(workspace, ".agents", "agents", defaultACPAgent+".md"), false) {
+		return "", false
+	}
+	return hookName, true
+}
+
+func readGuardMeta(workspace string) (guardMeta, bool) {
+	data, err := os.ReadFile(filepath.Join(workspace, guardMetaPath))
+	if err != nil {
+		return guardMeta{}, false
+	}
+	var meta guardMeta
+	if json.Unmarshal(data, &meta) != nil || meta.Hook == "" {
+		return guardMeta{}, false
+	}
+	return meta, true
+}
 
 // AntigravityWorkspace is the folder agy runs in, inside NeoSwitch's state folder.
 func AntigravityWorkspace(stateDir string) string {
@@ -99,14 +222,36 @@ tools:
 `
 )
 
-// installToolGuard prepares workspace: the hook binary, hooks.json, the slim custom agent definition, and the decision records, dropping records older than a day and hook binaries older than a month. Files are rewritten only when their content changes, atomically, so a running agy never reads half a file.
+// ensureToolGuard leaves an already-valid tool guard untouched (for read-only probes such as status/SignedIn/Usage/Credits and sign-in helpers) so older CLI windows never copy binaries, rewrite hooks.json, or prune a running daemon's hook. When the guard is missing or incomplete it falls through to installToolGuard.
+func ensureToolGuard(workspace string) error {
+	guardMu.Lock()
+	defer guardMu.Unlock()
+	if _, ok := validateInstalledGuard(workspace); ok {
+		return nil
+	}
+	return installToolGuardLocked(workspace)
+}
+
+// installToolGuard prepares workspace: the hook binary, hooks.json, the slim custom agent definition, version metadata, and the decision records, dropping records older than a day and pruning stale hook binaries. If workspace already holds a valid guard installed by a strictly newer NeoSwitch release (verified against .neoswitch/guard.json), installToolGuard keeps it intact rather than downgrading a running newer daemon. Files are rewritten only when their content changes, atomically, so a running agy never reads half a file.
 func installToolGuard(workspace string) error {
+	guardMu.Lock()
+	defer guardMu.Unlock()
+	return installToolGuardLocked(workspace)
+}
+
+func installToolGuardLocked(workspace string) error {
+	records := filepath.Join(workspace, guardRecords)
+	if installedHook, ok := validateInstalledGuard(workspace); ok {
+		if meta, hasMeta := readGuardMeta(workspace); hasMeta && meta.Hook == installedHook && daemon.NewerVersion(meta.Version, currentGuardVersion()) {
+			pruneOlder(records, guardRecordAge, "")
+			return nil
+		}
+	}
 	exe, sum, err := selfExecutable()
 	if err != nil {
 		return fmt.Errorf("locate NeoSwitch: %w", err)
 	}
 	agents := filepath.Join(workspace, ".agents")
-	records := filepath.Join(workspace, guardRecords)
 	for _, dir := range []string{filepath.Join(agents, "bin"), filepath.Join(agents, "agents"), records} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
@@ -121,6 +266,10 @@ func installToolGuard(workspace string) error {
 		if err := copyFileAtomic(exe, hook, 0o700); err != nil {
 			return fmt.Errorf("copy the tool guard: %w", err)
 		}
+	} else {
+		// Refresh mtime so even older pre-fix binaries' mtime-based pruning treats the active daemon's hook as newest.
+		now := time.Now()
+		_ = os.Chtimes(hook, now, now)
 	}
 	command := "./bin/" + name
 	if runtime.GOOS == "windows" {
@@ -138,9 +287,17 @@ func installToolGuard(workspace string) error {
 	if err := writeIfChanged(filepath.Join(agents, "agents", defaultACPAgent+".md"), []byte(slimAgentDefinition)); err != nil {
 		return err
 	}
+	metaBytes, _ := json.Marshal(guardMeta{Version: currentGuardVersion(), Hook: name})
+	if err := writeIfChanged(filepath.Join(workspace, guardMetaPath), append(metaBytes, '\n')); err != nil {
+		return err
+	}
 	pruneOlder(records, guardRecordAge, "")
-	// Keep the current hook binary, any binary modified within 15 minutes (longer than handover's 10-minute drain), and at most 1 older extra within 30 days (covering the immediate predecessor during handover drains without accumulating copies).
-	pruneHookBinaries(filepath.Join(agents, "bin"), name, 1, 15*time.Minute, 30*24*time.Hour)
+	protected := []string{name}
+	if activeHook, ok := installedHookBinary(workspace); ok && activeHook != name {
+		protected = append(protected, activeHook)
+	}
+	// Keep the current hook binary, any hook binary currently referenced by hooks.json, any binary modified within 15 minutes (longer than handover's 10-minute drain), and at most 1 older extra within 30 days (covering the immediate predecessor during handover drains without accumulating copies).
+	pruneHookBinariesProtected(filepath.Join(agents, "bin"), protected, 1, 15*time.Minute, 30*24*time.Hour)
 	return nil
 }
 
@@ -206,6 +363,11 @@ func pruneOlder(dir string, age time.Duration, keep string) {
 
 // pruneHookBinaries keeps keep, every regular file modified within minAge (covering active handover drains), and at most maxExtra newest older files not older than maxAge, removing the rest.
 func pruneHookBinaries(dir, keep string, maxExtra int, minAge, maxAge time.Duration) {
+	pruneHookBinariesProtected(dir, []string{keep}, maxExtra, minAge, maxAge)
+}
+
+// pruneHookBinariesProtected keeps every filename in protected (regardless of age), every regular file modified within minAge (covering active handover drains), and at most maxExtra newest older files not older than maxAge, removing the rest.
+func pruneHookBinariesProtected(dir string, protected []string, maxExtra int, minAge, maxAge time.Duration) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -217,7 +379,7 @@ func pruneHookBinaries(dir, keep string, maxExtra int, minAge, maxAge time.Durat
 	var older []candidate
 	now := time.Now()
 	for _, entry := range entries {
-		if entry.Name() == keep {
+		if slices.Contains(protected, entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()

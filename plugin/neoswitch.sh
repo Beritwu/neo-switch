@@ -11,12 +11,17 @@ bin="$cache/neoswitch-$(printf '%s' "$root" | cksum | cut -d' ' -f1)"
 # latest_cached prints the latest release among the binaries in the cache, or nothing.
 latest_cached() {
 	latest=
+	latest_ver=
 	for cached in "$cache"/neoswitch-*; do
-		case $cached in *.tmp) continue ;; esac
+		case $cached in *.tmp | *.build-failed) continue ;; esac
 		if [ -f "$cached" ] && [ -x "$cached" ]; then
-			# A binary that predates is-newer fails it, so a later release is never passed over for it.
-			if [ -z "$latest" ] || "$cached" is-newer "$("$cached" version 2>/dev/null | cut -d' ' -f2)" "$("$latest" version 2>/dev/null | cut -d' ' -f2)" 2>/dev/null; then
+			cached_ver=$("$cached" version 2>/dev/null | cut -d' ' -f2 || true)
+			# A binary that predates is-newer fails it, so a later release is never passed over for it; also replace an unparsable (e.g. dev) latest with any parsable release.
+			if [ -z "$latest" ] ||
+				([ -n "$cached_ver" ] && "$cached" is-newer "$cached_ver" "$latest_ver" 2>/dev/null) ||
+				([ -n "$cached_ver" ] && "$cached" is-newer "$cached_ver" "v0.0.0" 2>/dev/null && ! "$cached" is-newer "$latest_ver" "v0.0.0" 2>/dev/null); then
 				latest=$cached
+				latest_ver=$cached_ver
 			fi
 		fi
 	done
@@ -26,7 +31,7 @@ if [ "${1:-}" = "--cached" ]; then
 	shift
 	latest=$(latest_cached)
 	if [ -f "$bin" ] && [ -x "$bin" ]; then
-		if [ -n "$latest" ] && [ "$latest" != "$bin" ]; then
+		if [ ! -e "$root/.git" ] && [ -n "$latest" ] && [ "$latest" != "$bin" ]; then
 			latest_ver=$("$latest" version 2>/dev/null | cut -d' ' -f2 || true)
 			bin_ver=$("$bin" version 2>/dev/null | cut -d' ' -f2 || true)
 			if [ -n "$latest_ver" ] && [ -n "$bin_ver" ] && "$latest" is-newer "$latest_ver" "$bin_ver" 2>/dev/null; then
@@ -51,9 +56,26 @@ builds() {
 	[ -n "$(find "$root/cmd" "$root/internal" "$root/go.mod" "$root/go.sum" -newer "$build_failed" \( -name '*.go' -o -name 'go.*' \) -print 2>/dev/null | head -n 1)" ]
 }
 version=v$(tr -d ' \t\r\n' <"$root/VERSION")
-# --ready exits 0 when a run would start at once, and 1 when it would first build or download NeoSwitch, so the plugin's mod can say so before a wait of up to a minute.
+# delegated_cached prints a strictly newer cached release to run in place of an older installed plugin for passive attach or read-only status (even when an older $bin is still on disk). Local git checkouts and explicit user commands (e.g. /neoswitch:on for rollbacks) still use their own source.
+delegated_cached() {
+	sub=${1:-}
+	case $sub in
+	attach | status) ;;
+	*) return 1 ;;
+	esac
+	[ ! -e "$root/.git" ] || return 1
+	latest=$(latest_cached)
+	[ -n "$latest" ] && [ "$latest" != "$bin" ] || return 1
+	latest_ver=$("$latest" version 2>/dev/null | cut -d' ' -f2 || true)
+	[ -n "$latest_ver" ] && "$latest" is-newer "$latest_ver" "$version" 2>/dev/null || return 1
+	printf '%s' "$latest"
+}
+# --ready [subcommand] exits 0 when a run would start at once (including when attach/status delegates to a strictly newer cached release), and 1 when it would first build or download NeoSwitch, so the plugin's mod can say so before a wait of up to a minute.
 if [ "${1:-}" = "--ready" ]; then
 	if current; then
+		exit 0
+	fi
+	if delegated_cached "${2:-}" >/dev/null; then
 		exit 0
 	fi
 	if ! builds; then
@@ -66,18 +88,11 @@ if [ "${1:-}" = "--ready" ]; then
 	fi
 	exit 1
 fi
+if newer=$(delegated_cached "${1:-}"); then
+	exec "$newer" "$@"
+fi
 if current; then
 	exec "$bin" "$@"
-fi
-# An older installed plugin whose binary was pruned after an update delegates passive attach to the newer cached release instead of rebuilding itself on /clear or resume. Local git checkouts and explicit user commands (e.g. /neoswitch:on for rollbacks) still build their own source.
-if [ "${1:-}" = "attach" ] && [ ! -e "$root/.git" ]; then
-	latest=$(latest_cached)
-	if [ -n "$latest" ]; then
-		latest_ver=$("$latest" version 2>/dev/null | cut -d' ' -f2 || true)
-		if [ -n "$latest_ver" ] && "$latest" is-newer "$latest_ver" "$version" 2>/dev/null; then
-			exec "$latest" "$@"
-		fi
-	fi
 fi
 preparing="NeoSwitch: getting ready after an install or update; this can take up to a minute."
 # removal is where the README says how to turn NeoSwitch off or remove it by hand.

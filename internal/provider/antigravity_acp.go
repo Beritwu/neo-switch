@@ -126,7 +126,7 @@ func (a *AntigravityACP) Model() string { return a.model }
 
 // Login performs ACP's protocol-driven OAuth flow. The agy ACP server owns the browser callback and keyring state, so this method never reads a token or waits for an authorization code on stdin. It uses a dedicated agy process that exits when the login finishes.
 func (a *AntigravityACP) Login(ctx context.Context) error {
-	c, err := startACP(a.path, a.agent, a.cwd)
+	c, err := startProbeACP(a.path, a.agent, a.cwd)
 	if err != nil {
 		return err
 	}
@@ -163,7 +163,7 @@ func (a *AntigravityACP) Login(ctx context.Context) error {
 
 // probeSession opens one session in a dedicated agy process and closes it without prompting, then stops that process.
 func (a *AntigravityACP) probeSession(ctx context.Context) (acp.NewSessionResponse, error) {
-	c, err := startACP(a.path, a.agent, a.cwd)
+	c, err := startProbeACP(a.path, a.agent, a.cwd)
 	if err != nil {
 		return acp.NewSessionResponse{}, err
 	}
@@ -299,6 +299,8 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		started:   time.Now(),
 	}
 	x.role, x.owner = originRole(req.Origin)
+	c.trackOwner(x.owner)
+	x.ownerTracked = true
 	keys := historyKeys(req.Contents)
 	pieces, continued := a.continuation(ctx, x, req, keys, reqModelKind)
 	fresh := x.session == nil
@@ -306,7 +308,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		if fresh {
 			// Only NeoSwitch's own instructions go in the session system prompt; Claude Code's system instructions and tool definitions stay in the prompt (see acpAnswerInstructions).
 			if x.session, err = a.newSession(ctx, c, x.model, acpAnswerInstructions, reqModelKind); err != nil {
-				c.release()
+				x.release()
 				return nil, err
 			}
 			x.model = x.session.model
@@ -333,23 +335,39 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			}
 			args := []any{"prompts", len(prompts), "bytes", size, "new_session", fresh, "class", req.Origin.Class, "kind", req.Origin.Kind, "has_agent", req.Origin.Agent != "", "has_tools", req.Config != nil && len(req.Config.Tools) > 0, "callable_tools", len(answerToolNames(req)), "max_tokens", maxTokens, "model", x.session.model}
 			if fresh {
+				detail := x.missDetail
+				if detail.active == 0 {
+					detail = c.missSnapshot(x.owner, len(req.Contents))
+				}
 				if x.reuseMiss != "" && x.reuseMiss != "first_turn" {
 					args = append(args, "reuse_miss", x.reuseMiss)
-					if x.reuseMiss == "key_mismatch" && x.missDetail.ownerIdle > 0 {
-						args = append(args, "req_msgs", x.missDetail.reqMsgs, "owner_idle", x.missDetail.ownerIdle, "owner_max_msgs", x.missDetail.ownerMaxMsgs)
-						if x.role == roleOther {
-							args = append(args, "owner_empty_branch", x.missDetail.ownerEmptyBranch, "owner_branch_msgs", x.missDetail.ownerBranchMsgs)
-						}
-						if x.missDetail.commonPrefix >= 0 {
-							args = append(args, "common_prefix", x.missDetail.commonPrefix)
-						}
-						if x.missDetail.diffRole != "" {
-							args = append(args, "diff_role", x.missDetail.diffRole)
-						}
-						args = append(args, "fork_enabled", c.sessionFork)
-						if parentOwnerFor(x.owner) != "" {
-							args = append(args, "parent_idle_msgs", x.missDetail.parentIdleMsgs)
-						}
+				}
+				args = append(args, "req_msgs", detail.reqMsgs, "active", detail.active, "idle_sessions", detail.idleSessions, "fork_enabled", c.sessionFork)
+				if !c.started.IsZero() {
+					args = append(args, "conn_age", time.Since(c.started).Round(time.Second))
+				}
+				if x.forkSkip != "" {
+					args = append(args, "fork_skip", x.forkSkip)
+				}
+				if detail.expiredCount > 0 {
+					args = append(args, "expired_idle", detail.expiredCount)
+				}
+				if detail.ownerActive {
+					args = append(args, "owner_active", true)
+				}
+				if parentOwnerFor(x.owner) != "" {
+					args = append(args, "parent_idle_msgs", detail.parentIdleMsgs, "parent_active", detail.parentActive)
+				}
+				if x.reuseMiss == "key_mismatch" && detail.ownerIdle > 0 {
+					args = append(args, "owner_idle", detail.ownerIdle, "owner_max_msgs", detail.ownerMaxMsgs)
+					if x.role == roleOther {
+						args = append(args, "owner_empty_branch", detail.ownerEmptyBranch, "owner_branch_msgs", detail.ownerBranchMsgs)
+					}
+					if detail.commonPrefix >= 0 {
+						args = append(args, "common_prefix", detail.commonPrefix)
+					}
+					if detail.diffRole != "" {
+						args = append(args, "diff_role", detail.diffRole)
 					}
 				}
 			} else {
@@ -419,7 +437,8 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 					x.sentToolsBytes = 0
 					x.lastMsgBytes = 0
 					x.reuseMiss = "stale_session"
-					x.missDetail = keyMismatchDetail{}
+					x.missDetail = c.missSnapshot(x.owner, len(req.Contents))
+					x.forkSkip = ""
 					fresh = true
 					retriedStale = true
 					break
@@ -428,7 +447,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 					err = staleErr.wrapped
 				}
 				c.closeSessions([]*acpSession{x.session})
-				c.release()
+				x.release()
 				return nil, err
 			}
 		}
@@ -445,7 +464,7 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		}
 		return x, nil
 	}
-	c.release()
+	x.release()
 	return nil, errors.New("Antigravity ACP session retry exhausted")
 }
 
@@ -455,18 +474,27 @@ const acpToolUseRepair = "Your last answer started a tool call but was not valid
 // acpProseToolUseRepair asks a session that wrote a tool call after plain text to write the answer again as one envelope. The model may have meant the call only as an example, so it may also answer with text alone.
 const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
-// repairToolUse recovers a malformed tool call and passes the repaired answer to onText. It returns rewroteSession=true only when it prompted x.session to rewrite the call, so callers do not penalize sessions for local schema or ephemeral tagged-quote repairs that never touched x.session. Stray quotes whose place the tool's parameters settle are escaped first, with no model (acp_schema_repair.go). For large non-truncated JSON syntax errors, it next tries fast tagged-quote disambiguation in an isolated ephemeral session (inserting only backslash bytes while preserving x.result and x.session); otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
-func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) (bool, error) {
+// repairToolUse recovers a malformed tool call and passes the repaired answer to onText. It returns rewroteSession=true only when it prompted x.session to rewrite the call, so callers do not penalize sessions for local schema or ephemeral tagged-quote repairs that never touched x.session, and tailFixed naming any structural closing-punctuation fix applied locally so the next turn reminds the session to close envelopes cleanly. Stray quotes whose place the tool's parameters settle are escaped first, with no model (acp_schema_repair.go), including anchored missing-outer-brace compound cases on end_turn without an unclosed code fence. For large non-truncated JSON syntax errors, it next tries boundary-verified multi-tool schema repair and fast tagged-quote disambiguation in an isolated ephemeral session; otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
+func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) (bool, string, error) {
 	shapes := answerToolShapes(req)
-	patched, escaped, reason, multiReason, ok := escapeStrayQuotesBySchemaDetail(rawAnswer, malformed, shapes)
+	allowMissingOuterBrace := x.result.StopReason == acp.StopReasonEndTurn && !hasUnclosedCodeFence(rawAnswer)
+	patched, escaped, reason, multiReason, tailFixed, ok := escapeStrayQuotesBySchemaWithOptions(rawAnswer, malformed, shapes, allowMissingOuterBrace)
 	if ok {
 		if escaped > 0 {
-			acpLogger.Warn("Antigravity left quotes unescaped in a tool call; escaped them by the tool's parameters", "bytes", len(rawAnswer), "quotes", escaped)
+			logArgs := []any{"bytes", len(rawAnswer), "quotes", escaped}
+			if tailFixed != "" {
+				logArgs = append(logArgs, "tail_fix", tailFixed)
+			}
+			acpLogger.Warn("Antigravity left quotes unescaped in a tool call; escaped them by the tool's parameters", logArgs...)
 		} else {
-			acpLogger.Warn("Antigravity mismatched closing punctuation in a multi-Edit tool batch; repaired locally", "bytes", len(rawAnswer))
+			logArgs := []any{"bytes", len(rawAnswer)}
+			if tailFixed != "" {
+				logArgs = append(logArgs, "tail_fix", tailFixed)
+			}
+			acpLogger.Warn("Antigravity mismatched closing punctuation in a multi-Edit tool batch; repaired locally", logArgs...)
 		}
 		onText(patched)
-		return false, nil
+		return false, tailFixed, nil
 	} else if len(rawAnswer) >= quoteRepairMinBytes {
 		// A large call these rules cannot settle goes to the model repairs below; how often this happens decides whether a raw-block format for long values is worth adding.
 		args := []any{"bytes", len(rawAnswer), "reason", reason}
@@ -487,23 +515,27 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		}
 		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", args...)
 	}
-	if reason == "multiple tool calls in tool_uses" && (multiReason == "non-edit tool" || multiReason == "no edit schema") && canSurgicalQuoteRepair(rawAnswer, malformed) {
-		if cand, ok := planMultiToolSchemaRepair(rawAnswer, malformed, shapes, names); ok {
+	if reason == "multiple tool calls in tool_uses" && (multiReason == "non-edit tool" || multiReason == "no edit schema") && canSurgicalQuoteRepairWithStop(rawAnswer, x.result.StopReason, malformed) {
+		if cand, ok := planMultiToolSchemaRepairWithOptions(rawAnswer, malformed, shapes, names, allowMissingOuterBrace); ok {
 			started := time.Now()
 			if a.verifyMultiToolBoundaries(ctx, x, cand, names) {
-				acpLogger.Warn("Antigravity malformed multi-tool call repaired via schema and boundary verification", "bytes", len(rawAnswer), "calls", cand.calls, "quotes", cand.escaped, "elapsed", time.Since(started).Round(time.Millisecond))
+				logArgs := []any{"bytes", len(rawAnswer), "calls", cand.calls, "quotes", cand.escaped, "elapsed", time.Since(started).Round(time.Millisecond)}
+				if cand.tailFixed != "" {
+					logArgs = append(logArgs, "tail_fix", cand.tailFixed)
+				}
+				acpLogger.Warn("Antigravity malformed multi-tool call repaired via schema and boundary verification", logArgs...)
 				onText(cand.patched)
-				return false, nil
+				return false, cand.tailFixed, nil
 			}
 			acpLogger.Warn("Antigravity multi-tool boundary verification rejected schema split; checking fallback", "bytes", len(rawAnswer), "calls", cand.calls, "elapsed", time.Since(started).Round(time.Millisecond))
 		}
 	}
-	if canSurgicalQuoteRepair(rawAnswer, malformed) {
+	if canSurgicalQuoteRepairWithStop(rawAnswer, x.result.StopReason, malformed) {
 		started := time.Now()
 		if patched, rounds, ok := a.repairMalformedQuotes(ctx, x, rawAnswer, names); ok {
 			acpLogger.Warn("Antigravity malformed tool call repaired via tagged quote escaping", "bytes", len(rawAnswer), "rounds", rounds, "elapsed", time.Since(started).Round(time.Millisecond))
 			onText(patched)
-			return false, nil
+			return false, "", nil
 		} else {
 			acpLogger.Warn("Antigravity tagged quote repair did not resolve malformed tool call; checking fallback", "bytes", len(rawAnswer), "rounds", rounds, "elapsed", time.Since(started).Round(time.Millisecond), "error", malformed.cause)
 		}
@@ -512,8 +544,8 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < largeRewriteMinRemaining {
 			acpLogger.Warn("Skipping full tool-call rewrite because remaining timeout budget is too small", "bytes", len(rawAnswer), "remaining", time.Until(deadline).Round(time.Second))
 			x.c.closeSessions([]*acpSession{x.session})
-			x.c.release()
-			return false, &translate.RetryableError{Message: "Antigravity returned a large malformed tool call and not enough time remained to rewrite it. Retrying."}
+			x.release()
+			return false, "", &translate.RetryableError{Message: "Antigravity returned a large malformed tool call and not enough time remained to rewrite it. Retrying."}
 		}
 	}
 	started := time.Now()
@@ -536,11 +568,11 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 	if err != nil {
 		acpLogger.Warn("Antigravity malformed tool-call rewrite failed", "bytes", len(rawAnswer), "level", repairLevel, "elapsed", time.Since(started).Round(time.Millisecond))
 		x.c.closeSessions([]*acpSession{x.session})
-		x.c.release()
-		return true, err
+		x.release()
+		return true, "", err
 	}
 	x.result = result
-	return true, nil
+	return true, "", nil
 }
 
 // secondMalformed turns a tool call that is still malformed after repairToolUse into an error Claude Code retries, which starts the request over in a new session.
@@ -566,6 +598,9 @@ const acpCompactionSkipMany = "The conversation so far is in the previous messag
 
 // acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
 const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
+
+// acpTailFixReminder nudges a continued session to close its outer JSON brackets/braces cleanly after a locally repaired tail (e.g. missing outer `}`), breaking in-session self-reinforcement without closing the session.
+const acpTailFixReminder = "Reminder: close the JSON envelope completely, matching every \"[\" and \"{\" through the final \"}\".\n\n"
 
 func (a *AntigravityACP) requestSessionModel(c *acpConn, req translate.Request) (string, sessionModelKind) {
 	if req.Origin.AutoModeCheck && req.WebSearch == nil {
@@ -609,6 +644,8 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		}
 		if sess.consecutiveNoEnvelope > 0 {
 			continued += acpEnvelopeReminder
+		} else if sess.tailFixReminder {
+			continued += acpTailFixReminder
 		}
 		rawSystemToSend := rawSystem
 		systemAppended := false
@@ -658,17 +695,19 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		return freshPrompts
 	}
 	var (
-		s          *acpSession
-		from       int
-		skipped    int
-		miss       string
-		missDetail keyMismatchDetail
-		forked     bool
-		prePieces  []acpPiece
-		preCont    string
-		preSys     int
-		preTools   int
-		preLast    int
+		s                 *acpSession
+		from              int
+		skipped           int
+		miss              string
+		missDetail        keyMismatchDetail
+		forked            bool
+		forkSkip          string
+		compactionForkErr bool
+		prePieces         []acpPiece
+		preCont           string
+		preSys            int
+		preTools          int
+		preLast           int
 	)
 	if x.role == roleCompaction && x.c.sessionFork {
 		if src, srcFrom, srcSkip, release := x.c.acquireCompactionForkSource(keys, x.owner, x.model); src != nil {
@@ -679,10 +718,12 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 				clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
 			}()
 			if err != nil {
+				compactionForkErr = true
 				if isStaleSessionRPCError(err, x.model) {
 					acpLogger.Warn("Antigravity compaction fork source was rejected as stale; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
 					x.c.dropIdleSession(src)
 					miss = "stale_session"
+					missDetail = x.c.missSnapshot(x.owner, len(req.Contents))
 				} else {
 					acpLogger.Warn("Antigravity compaction fork failed; claiming idle session instead", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
 					s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
@@ -697,8 +738,12 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	} else {
 		s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
 	}
-	if s == nil && x.c.sessionFork {
-		if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, 1); src != nil {
+	if s == nil {
+		if !x.c.sessionFork {
+			forkSkip = "fork_disabled"
+		} else if miss == "stale_session" {
+			forkSkip = "fork_error"
+		} else if src, srcFrom, release, acqMiss := x.c.acquireForkSourceDetail(keys, x.ccSession, x.model, 1); src != nil {
 			var clone *acpSession
 			var srcPieces []acpPiece
 			var srcContinued string
@@ -709,6 +754,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 				defer release()
 				srcPieces, srcContinued, srcSys, srcTools, srcLast = buildPieces(src, srcFrom, true, 0)
 				if srcPrompts := promptCount(srcPieces, x.c.systemPromptAppend, srcContinued); srcPrompts > 1 && srcPrompts >= getFreshPrompts() {
+					forkSkip = "no_prompt_savings"
 					return
 				}
 				shouldFork = true
@@ -716,6 +762,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 			}()
 			if shouldFork {
 				if err != nil {
+					forkSkip = "fork_error"
 					acpLogger.Warn("Antigravity session fork failed; falling back to a fresh session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
 				} else {
 					s, from, skipped, forked = clone, srcFrom, 0, true
@@ -723,11 +770,16 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 					prePieces, preCont, preSys, preTools, preLast = srcPieces, srcContinued, srcSys, srcTools, srcLast
 				}
 			}
+		} else if compactionForkErr {
+			forkSkip = "fork_error"
+		} else {
+			forkSkip = acqMiss
 		}
 	}
 	if s == nil {
 		x.reuseMiss = miss
 		x.missDetail = missDetail
+		x.forkSkip = forkSkip
 		return nil, ""
 	}
 	var pieces []acpPiece
@@ -740,40 +792,47 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	}
 	if !forked && from < n-1 && skipped == 0 {
 		if stalePrompts := promptCount(pieces, s.systemPrompted, continued); stalePrompts > 1 {
-			if x.c.sessionFork {
-				if src, srcFrom, release := x.c.acquireForkSource(keys, x.ccSession, x.model, from); src != nil {
-					var clone *acpSession
-					var srcPieces []acpPiece
-					var srcContinued string
-					var srcSys, srcTools, srcLast int
-					var err error
-					shouldFork := false
-					func() {
-						defer release()
-						srcPieces, srcContinued, srcSys, srcTools, srcLast = buildPieces(src, srcFrom, true, 0)
-						if promptCount(srcPieces, x.c.systemPromptAppend, srcContinued) >= stalePrompts {
-							return
-						}
-						shouldFork = true
-						clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
-					}()
-					if shouldFork {
-						if err != nil {
-							acpLogger.Warn("Antigravity session fork failed; continuing existing branch session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
-						} else {
-							stale := s
-							go x.c.closeSessions([]*acpSession{stale})
-							s, from, forked = clone, srcFrom, true
-							x.model = s.model
-							pieces, continued, sysBytes, toolsBytes, lastMsgBytes = srcPieces, srcContinued, srcSys, srcTools, srcLast
-						}
+			branchForkSkip := ""
+			if !x.c.sessionFork {
+				branchForkSkip = "fork_disabled"
+			} else if src, srcFrom, release, acqMiss := x.c.acquireForkSourceDetail(keys, x.ccSession, x.model, from); src != nil {
+				var clone *acpSession
+				var srcPieces []acpPiece
+				var srcContinued string
+				var srcSys, srcTools, srcLast int
+				var err error
+				shouldFork := false
+				func() {
+					defer release()
+					srcPieces, srcContinued, srcSys, srcTools, srcLast = buildPieces(src, srcFrom, true, 0)
+					if promptCount(srcPieces, x.c.systemPromptAppend, srcContinued) >= stalePrompts {
+						branchForkSkip = "no_prompt_savings"
+						return
+					}
+					shouldFork = true
+					clone, err = a.forkSession(ctx, x.c, src, x.model, acpAnswerInstructions, forkKind)
+				}()
+				if shouldFork {
+					if err != nil {
+						branchForkSkip = "fork_error"
+						acpLogger.Warn("Antigravity session fork failed; continuing existing branch session", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
+					} else {
+						stale := s
+						go x.c.closeSessions([]*acpSession{stale})
+						s, from, forked = clone, srcFrom, true
+						x.model = s.model
+						pieces, continued, sysBytes, toolsBytes, lastMsgBytes = srcPieces, srcContinued, srcSys, srcTools, srcLast
 					}
 				}
+			} else {
+				branchForkSkip = acqMiss
 			}
 			if !forked && stalePrompts > getFreshPrompts() {
 				stale := s
 				go x.c.closeSessions([]*acpSession{stale})
 				x.reuseMiss = "stale_branch_no_savings"
+				x.missDetail = x.c.missSnapshot(x.owner, len(req.Contents))
+				x.forkSkip = branchForkSkip
 				return nil, ""
 			}
 		}
@@ -956,6 +1015,7 @@ func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSe
 		prefixHashes:          slices.Clone(src.prefixHashes),
 		branchMsgs:            src.branchMsgs,
 		consecutiveNoEnvelope: src.consecutiveNoEnvelope,
+		tailFixReminder:       src.tailFixReminder,
 	}
 	if err := a.configureSessionModel(forkCtx, c, s, model, kind); err != nil {
 		return nil, err
@@ -1471,9 +1531,10 @@ type acpConn struct {
 	sinks map[acp.SessionId]func(acp.SessionUpdate)
 	// idle holds answered sessions waiting for the next request of their conversation.
 	idle []*acpSession
-	// active counts the requests using the connection; a retired one closes when the last of them ends.
-	active  int
-	retired bool
+	// active counts the requests using the connection; activeOwners tracks in-flight requests per session owner for reuse-miss concurrency diagnostics; a retired one closes when the last of them ends.
+	active       int
+	activeOwners map[string]int
+	retired      bool
 	// bgResolved, bgModel, bgMissing cache the resolved background model for this agy process/account, resetting cleanly on restart or account switch.
 	bgResolved      bool
 	bgModel         string
@@ -1501,13 +1562,26 @@ func acpEnv(environ []string) []string {
 }
 
 func startACP(path, agent, cwd string) (*acpConn, error) {
+	return startACPWithGuard(path, agent, cwd, true)
+}
+
+func startProbeACP(path, agent, cwd string) (*acpConn, error) {
+	return startACPWithGuard(path, agent, cwd, false)
+}
+
+func startACPWithGuard(path, agent, cwd string, install bool) (*acpConn, error) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		return nil, fmt.Errorf("prepare the Antigravity workspace: %w", err)
 	}
-	if err := installToolGuard(cwd); err != nil {
-		return nil, fmt.Errorf("install the Antigravity tool guard: %w", err)
+	if install {
+		if err := installToolGuard(cwd); err != nil {
+			return nil, fmt.Errorf("install the Antigravity tool guard: %w", err)
+		}
+	} else {
+		if err := ensureToolGuard(cwd); err != nil {
+			return nil, fmt.Errorf("install the Antigravity tool guard: %w", err)
+		}
 	}
-	// No --dangerously-skip-permissions: agy's own tools must ask through RequestPermission, which always refuses. Tools run only in Claude Code, under its permission rules.
 	cmd := exec.Command(path, "acp", "--agent", agent)
 	cmd.Dir = cwd
 	cmd.Env = acpEnv(os.Environ())
@@ -1567,6 +1641,54 @@ func (c *acpConn) acquire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.active++
+}
+
+func (c *acpConn) trackOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.activeOwners == nil {
+		c.activeOwners = make(map[string]int)
+	}
+	c.activeOwners[owner]++
+	c.mu.Unlock()
+}
+
+func (c *acpConn) untrackOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	c.mu.Lock()
+	if n := c.activeOwners[owner]; n <= 1 {
+		delete(c.activeOwners, owner)
+	} else {
+		c.activeOwners[owner] = n - 1
+	}
+	c.mu.Unlock()
+}
+
+// missSnapshot captures privacy-safe concurrency and idle-pool counts for new_session multi-prompt diagnostics when claimWithRoles did not run or was reset.
+func (c *acpConn) missSnapshot(owner string, reqMsgs int) keyMismatchDetail {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	parent := parentOwnerFor(owner)
+	parentIdleMsgs := 0
+	if parent != "" {
+		for _, s := range c.idle {
+			if s.owner == parent && s.msgCount > parentIdleMsgs {
+				parentIdleMsgs = s.msgCount
+			}
+		}
+	}
+	return keyMismatchDetail{
+		reqMsgs:        reqMsgs,
+		active:         c.active,
+		idleSessions:   len(c.idle),
+		ownerActive:    owner != "" && c.activeOwners[owner] > 1,
+		parentActive:   parent != "" && c.activeOwners[parent] > 0,
+		parentIdleMsgs: parentIdleMsgs,
+	}
 }
 
 func (c *acpConn) release() {
