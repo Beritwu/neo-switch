@@ -189,9 +189,13 @@ func TestACPStopsWhenAgyRunsAToolWithoutTheGuard(t *testing.T) {
 		}
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.conn != nil {
-		t.Fatal("the agy that ran a tool without the guard must be stopped")
+	mainConn := a.conn
+	a.mu.Unlock()
+	a.ephMu.Lock()
+	ephConn := a.ephemeralConn
+	a.ephMu.Unlock()
+	if mainConn != nil || ephConn != nil {
+		t.Fatal("the agy that ran a tool without the guard must stop both main and ephemeral connections")
 	}
 }
 

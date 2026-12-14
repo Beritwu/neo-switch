@@ -11,18 +11,19 @@ import (
 )
 
 // JudgeSafeguard runs a plain-text Auto Mode safety classification prompt in a fresh,
-// ephemeral ACP session using the resolved background model (gemini-4-hydrogen ->
-// gemini-4-carbon -> gemini-3.8-flash by default, or NEOSWITCH_SAFEGUARD_MODEL) at low
-// thought level. It bypasses acp_envelope.go so the classifier outputs its verdict JSON
-// directly without nested JSON escaping, pins system policy in
-// _meta.antigravity.systemPrompt.append when agy advertises it (separating policy from
-// the untrusted prompt under review), neutralizes agy slash commands, never pollutes the
-// idle session pool, and fails closed if agy attempts any tool call.
+// ephemeral ACP session on the dedicated recyclable ephemeral agy process using the
+// resolved background model (gemini-4-hydrogen -> gemini-4-carbon -> gemini-3.8-flash
+// by default, or NEOSWITCH_SAFEGUARD_MODEL) at low thought level. It bypasses
+// acp_envelope.go so the classifier outputs its verdict JSON directly without nested
+// JSON escaping, pins system policy in _meta.antigravity.systemPrompt.append when agy
+// advertises it (separating policy from the untrusted prompt under review), neutralizes
+// agy slash commands, never pollutes the idle session pool, and fails closed if agy
+// attempts any tool call.
 func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt string) (string, error) {
 	if a.unguarded.Load() {
 		return "", unguardedError
 	}
-	c, err := a.connection(ctx)
+	c, err := a.ephemeralConnection(ctx)
 	if err != nil {
 		return "", err
 	}

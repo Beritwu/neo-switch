@@ -273,13 +273,22 @@ func TestAutoModeCheckFallbackUsesFastModelLowThinkingAndEphemeralSession(t *tes
 		t.Fatalf("auto mode check got %+v, want model=gemini-4-hydrogen level=low", got)
 	}
 	a.mu.Lock()
-	c := a.conn
+	mainConn := a.conn
 	a.mu.Unlock()
+	if mainConn != nil {
+		t.Fatal("main stateful connection was started by ephemeral AutoModeCheck")
+	}
+	a.ephMu.Lock()
+	c := a.ephemeralConn
+	a.ephMu.Unlock()
+	if c == nil {
+		t.Fatal("ephemeral connection was not started by AutoModeCheck")
+	}
 	c.mu.Lock()
 	idleCount := len(c.idle)
 	c.mu.Unlock()
 	if idleCount != 0 {
-		t.Fatalf("c.idle has %d sessions after ephemeral auto mode check, want 0", idleCount)
+		t.Fatalf("ephemeralConn.idle has %d sessions after ephemeral auto mode check, want 0", idleCount)
 	}
 
 	// NEOSWITCH_SAFEGUARD_MODEL overrides the model used for Auto Mode checks.

@@ -826,7 +826,12 @@ func TestClassifyNoEnvelope(t *testing.T) {
 	}{
 		{"", false, "empty"},
 		{"```json\n{\"text\":\"hi\"}\n```", false, "starts_with_fence"},
-		{"`acp_session.go` was updated.", false, "starts_with_backtick"},
+		{"``json\n{broken", false, "starts_with_backtick"},
+		{"`unclosed backtick", false, "starts_with_backtick"},
+		{"`{\"text\":\"hi\"}`", false, "starts_with_backtick"},
+		{"`[{\"name\":\"Read\"}]`", false, "starts_with_backtick"},
+		{"`acp_session.go` was updated.", true, "plain_prose"},
+		{"`acp_session.go` {" + `"tool_use":{"name":"Read","input":{}}}`, false, "embedded_envelope"},
 		{`{broken`, false, "starts_with_brace"},
 		{`[{"name":"Read"}]`, false, "starts_with_bracket"},
 		{`"quoted"`, false, "starts_with_quote"},
@@ -1075,5 +1080,103 @@ func TestPromptTextRunesMatchesACPPrompt(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("promptTextRunes allocs = %v, want 0", allocs)
+	}
+}
+
+func TestParseAnswerExtraBraceAndStrictKeyGuard(t *testing.T) {
+	t.Run("name-first extra brace repaired locally", func(t *testing.T) {
+		raw := `{"tool_uses":[{"name":"Read","input":{"file_path":"a.go"}}}]}`
+		parts, detail, err := parseAnswerDetail(raw)
+		if err != nil {
+			t.Fatalf("parseAnswerDetail err = %v", err)
+		}
+		if !detail.exact || detail.repairedTail != "extra_brace" {
+			t.Fatalf("detail = %+v, want exact=true repairedTail=extra_brace", detail)
+		}
+		if len(parts) != 1 || parts[0].FunctionCall == nil || parts[0].FunctionCall.Name != "Read" || parts[0].FunctionCall.Args["file_path"] != "a.go" {
+			t.Fatalf("parts = %#v", parts)
+		}
+	})
+
+	t.Run("input-first extra brace repaired locally", func(t *testing.T) {
+		raw := `{"tool_uses":[{"input":{"file_path":"a.go"},"name":"Read"}}]}`
+		parts, detail, err := parseAnswerDetail(raw)
+		if err != nil {
+			t.Fatalf("parseAnswerDetail err = %v", err)
+		}
+		if !detail.exact || detail.repairedTail != "extra_brace" {
+			t.Fatalf("detail = %+v, want exact=true repairedTail=extra_brace", detail)
+		}
+		if len(parts) != 1 || parts[0].FunctionCall == nil || parts[0].FunctionCall.Name != "Read" {
+			t.Fatalf("parts = %#v", parts)
+		}
+	})
+
+	t.Run("missing brace on nested object input is not shadowed by extra brace", func(t *testing.T) {
+		raw := `{"tool_uses":[{"name":"Tool","input":{"nested":{"k":"v"}}]}`
+		parts, detail, err := parseAnswerDetail(raw)
+		if err != nil {
+			t.Fatalf("parseAnswerDetail err = %v", err)
+		}
+		if !detail.exact || detail.repairedTail != "missing_brace" {
+			t.Fatalf("detail = %+v, want exact=true repairedTail=missing_brace", detail)
+		}
+		if len(parts) != 1 || parts[0].FunctionCall == nil || parts[0].FunctionCall.Name != "Tool" {
+			t.Fatalf("parts = %#v", parts)
+		}
+	})
+
+	// Adversarial negative controls: unescaped quotes that close input early and smuggle unknown/duplicate keys MUST be rejected so schema/quote repair handles them instead of silently truncating input.
+	adversarial := []struct {
+		name string
+		raw  string
+	}{
+		{"unknown key in tool call", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.go","content":"a"},"x":"b"}}]}`},
+		{"duplicate name key in tool call", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.go","content":"a"},"name":"Write"}}]}`},
+		{"duplicate input key in tool call", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.go","content":"a"},"input":{"file_path":"a.go","content":"b"}}}]}`},
+		{"unknown top-level key on missing outer brace", `{"tool_uses":[{"name":"Write","input":{"file_path":"a.go","content":"a"}}],"extra":"bad"`},
+	}
+	for _, tc := range adversarial {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseAnswerDetail(tc.raw)
+			var malformed *malformedToolUseError
+			if !errors.As(err, &malformed) {
+				t.Fatalf("parseAnswerDetail(%s) err = %v, want *malformedToolUseError (must reject unknown/duplicate keys)", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestTailFixReminderForKindsAndSingleCanonicalPromptShape(t *testing.T) {
+	for _, prompt := range []struct {
+		name string
+		text string
+	}{
+		{"acpAnswerInstructions", acpAnswerInstructions},
+		{"acpToolUseRepair", acpToolUseRepair},
+		{"acpProseToolUseRepair", acpProseToolUseRepair},
+	} {
+		if strings.Contains(prompt.text, `"tool_use":`) {
+			t.Fatalf("%s must teach only canonical tool_uses array, got: %s", prompt.name, prompt.text)
+		}
+		if !strings.Contains(prompt.text, `"tool_uses":[`) {
+			t.Fatalf("%s missing canonical tool_uses array example: %s", prompt.name, prompt.text)
+		}
+	}
+	if got := tailFixReminderFor(""); got != "" {
+		t.Fatalf("tailFixReminderFor(\"\") = %q, want empty", got)
+	}
+	if got := tailFixReminderFor("extra_bracket"); got != acpExtraBracketTailFixReminder {
+		t.Fatalf("extra_bracket reminder = %q, want targeted extra_bracket reminder", got)
+	}
+	for _, k := range []string{"extra_brace", "extra_closing"} {
+		if got := tailFixReminderFor(k); got != acpExtraClosingTailFixReminder {
+			t.Fatalf("%s reminder = %q, want extra_closing reminder", k, got)
+		}
+	}
+	for _, k := range []string{"missing_outer_brace", "missing_bracket", "missing_brace"} {
+		if got := tailFixReminderFor(k); got != acpTailFixReminder {
+			t.Fatalf("%s reminder = %q, want missing-closing reminder", k, got)
+		}
 	}
 }

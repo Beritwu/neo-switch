@@ -1,10 +1,12 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -506,15 +508,17 @@ func TestEvictionClosesMainThreadSessionsLast(t *testing.T) {
 
 func TestACPSessionTTLAndTouchMain(t *testing.T) {
 	now := time.Now()
+	expiredMainAt := now.Add(-acpMainIdleTimeout - time.Minute)
+	reqKey := historyKey([]*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)})
 	c := &acpConn{
 		idle: []*acpSession{
 			// Subagent with branch still expires at acpIdleTimeout (30m), NOT 2h.
-			{id: "sub-35m", owner: "cc1\x00agent\x00a1", ccSession: "cc1", branch: "k1", model: "m1", idleSince: now.Add(-35 * time.Minute)},
+			{id: "sub-35m", owner: "cc1\x00agent\x00a1", ccSession: "cc1", branch: reqKey, model: "m1", idleSince: now.Add(-35 * time.Minute)},
 			// Main and auxiliary survive 45m (< 2h).
 			{id: "main-45m", owner: "cc1\x00main", ccSession: "cc1", main: true, model: "m1", idleSince: now.Add(-45 * time.Minute)},
-			{id: "aux-45m", owner: "cc1\x00auxiliary\x00summary-extraction", ccSession: "cc1", auxiliary: true, branch: "k1", model: "m1", idleSince: now.Add(-45 * time.Minute)},
-			// Already expired main (> 2h) must be pruned, never resurrected by touchMain.
-			{id: "main-expired", owner: "cc2\x00main", ccSession: "cc2", main: true, model: "m1", idleSince: now.Add(-acpMainIdleTimeout - time.Minute)},
+			{id: "aux-45m", owner: "cc1\x00auxiliary\x00summary-extraction", ccSession: "cc1", auxiliary: true, branch: reqKey, model: "m1", idleSince: now.Add(-45 * time.Minute)},
+			// Already expired main (> 2h) must never be resurrected by touchMain, and stays visible to claimWithRoles for reuse_miss=expired.
+			{id: "main-expired", owner: "cc2\x00main", ccSession: "cc2", main: true, key: reqKey, model: "m1", idleSince: expiredMainAt},
 		},
 	}
 	c.touchMain("cc1")
@@ -525,17 +529,25 @@ func TestACPSessionTTLAndTouchMain(t *testing.T) {
 	for _, s := range c.idle {
 		got[s.id] = s
 	}
-	if got["sub-35m"] != nil {
-		t.Fatal("subagent idle 35m must expire at acpIdleTimeout even when branch is set")
-	}
-	if got["main-expired"] != nil {
-		t.Fatal("already-expired main session must not be resurrected by touchMain")
-	}
 	if got["aux-45m"] == nil {
 		t.Fatal("auxiliary session idle 45m should survive under acpMainIdleTimeout")
 	}
 	if got["main-45m"] == nil || time.Since(got["main-45m"].idleSince) > 5*time.Second {
 		t.Fatalf("main-45m should have been refreshed by touchMain, got %+v", got["main-45m"])
+	}
+	if got["main-expired"] == nil || !got["main-expired"].idleSince.Equal(expiredMainAt) {
+		t.Fatalf("already-expired main session must not be resurrected by touchMain, got %+v", got["main-expired"])
+	}
+	// Subsequent claim for cc2's main session must prune expired sessions and classify reuse_miss as "expired" with expiredCount=2.
+	keys := []string{"empty", reqKey, "next"}
+	s, _, _, miss, detail := c.claimWithDetail(keys, roleMain, "cc2\x00main", "m1")
+	if s != nil || miss != "expired" || detail.expiredCount != 2 {
+		t.Fatalf("claim after touchMain = (%v, %q, expired=%d), want (nil, expired, 2)", s, miss, detail.expiredCount)
+	}
+	for _, rem := range c.idle {
+		if rem.id == "sub-35m" || rem.id == "main-expired" {
+			t.Fatalf("expired session %s should have been pruned by claim", rem.id)
+		}
 	}
 }
 
@@ -1370,5 +1382,117 @@ func TestTailFixReminderSentOnceAndClearedOnCleanTurn(t *testing.T) {
 	}
 	if got := generatedText(t, resp3); !strings.Contains(got, "prompt=3") || !strings.Contains(got, "reminder=false") {
 		t.Fatalf("turn3=%q, want prompt=3 reminder=false", got)
+	}
+}
+
+func TestExtraBracketTailFixReminderSentOnce(t *testing.T) {
+	a := newFakeACP(t, "tail-fix-extra-bracket")
+	toolConfig := &genai.GenerateContentConfig{
+		Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{
+			{Name: "Read", ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"file_path": map[string]any{"type": "string"}}, "required": []any{"file_path"}}},
+		}}},
+	}
+	r1 := translate.Request{
+		Config:   toolConfig,
+		Origin:   translate.Origin{Session: "cc-eb", Class: "main", Kind: "main"},
+		Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "turn1"}}}},
+	}
+	resp1, err := a.Generate(context.Background(), r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts1 := resp1.Candidates[0].Content.Parts
+	if len(parts1) != 1 || parts1[0].FunctionCall == nil || parts1[0].FunctionCall.Name != "Read" {
+		t.Fatalf("turn1 parts=%#v, want repaired Read call", parts1)
+	}
+
+	r2 := translate.Request{
+		Config: toolConfig,
+		Origin: r1.Origin,
+		Contents: []*genai.Content{
+			r1.Contents[0],
+			{Role: genai.RoleModel, Parts: parts1},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: parts1[0].FunctionCall.ID, Name: "Read", Response: map[string]any{"ok": true}}}}},
+		},
+	}
+	resp2, err := a.Generate(context.Background(), r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := generatedText(t, resp2); !strings.Contains(got, "prompt=2") || !strings.Contains(got, "extra_bracket_reminder=true") {
+		t.Fatalf("turn2=%q, want prompt=2 extra_bracket_reminder=true", got)
+	}
+
+	r3 := translate.Request{
+		Config: toolConfig,
+		Origin: r1.Origin,
+		Contents: append(slices.Clone(r2.Contents),
+			&genai.Content{Role: genai.RoleModel, Parts: resp2.Candidates[0].Content.Parts},
+			&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "turn3"}}},
+		),
+	}
+	resp3, err := a.Generate(context.Background(), r3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := generatedText(t, resp3); !strings.Contains(got, "prompt=3") || !strings.Contains(got, "extra_bracket_reminder=false") {
+		t.Fatalf("turn3=%q, want prompt=3 extra_bracket_reminder=false", got)
+	}
+}
+
+func TestExpiredCompactionAndBranchSessionDiagnostics(t *testing.T) {
+	now := time.Now()
+	keys := []string{"empty", "k1", "k2", "k3"}
+	c := &acpConn{
+		sessionFork: true,
+		idle: []*acpSession{
+			{id: "main-exp", owner: "cc1\x00main", ccSession: "cc1", main: true, key: "k2", msgCount: 2, model: "m1", idleSince: now.Add(-acpMainIdleTimeout - time.Minute)},
+			{id: "aux-exp", owner: "cc1\x00auxiliary\x00summary-extraction", ccSession: "cc1", auxiliary: true, key: "k-old", branch: "k1", branchMsgs: 1, model: "m1", idleSince: now.Add(-acpMainIdleTimeout - time.Minute)},
+		},
+	}
+	// acquireCompactionForkSource skips expired sessions without pruning them so fallback claimWithDetail still reports "expired".
+	if src, _, _, _ := c.acquireCompactionForkSource(keys, "cc1\x00main", "m1"); src != nil {
+		t.Fatalf("acquireCompactionForkSource returned expired session %v", src)
+	}
+	if len(c.idle) != 2 {
+		t.Fatalf("acquireCompactionForkSource pruned idle sessions early: len=%d, want 2", len(c.idle))
+	}
+	s, _, _, miss, detail := c.claimWithDetail(keys, roleCompaction, "cc1\x00main", "m1")
+	if s != nil || miss != "expired" || detail.expiredCount != 2 {
+		t.Fatalf("compaction claim = (%v, %q, expired=%d), want (nil, expired, 2)", s, miss, detail.expiredCount)
+	}
+
+	// Expired branched roleOther session also classifies as "expired".
+	c2 := &acpConn{
+		idle: []*acpSession{
+			{id: "aux-exp", owner: "cc1\x00auxiliary\x00summary-extraction", ccSession: "cc1", auxiliary: true, key: "k-old", branch: "k1", branchMsgs: 1, model: "m1", idleSince: now.Add(-acpMainIdleTimeout - time.Minute)},
+		},
+	}
+	s2, _, _, miss2, detail2 := c2.claimWithDetail(keys, roleOther, "cc1\x00auxiliary\x00summary-extraction", "m1")
+	if s2 != nil || miss2 != "expired" || detail2.expiredCount != 1 {
+		t.Fatalf("branch claim = (%v, %q, expired=%d), want (nil, expired, 1)", s2, miss2, detail2.expiredCount)
+	}
+}
+
+func TestSmallMalformedRewriteLogsSchemaReasonAndTailShape(t *testing.T) {
+	var buf bytes.Buffer
+	oldLogger := acpLogger
+	acpLogger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	t.Cleanup(func() { acpLogger = oldLogger })
+
+	a := newFakeACP(t, "tool-malformed")
+	req := toolsRequest("run", "Bash")
+	_, _ = a.Generate(context.Background(), req)
+	logged := buf.String()
+	if !strings.Contains(logged, `schema_reason=`) || !strings.Contains(logged, `tail_shape=`) {
+		t.Fatalf("small malformed rewrite log missing schema_reason or tail_shape:\n%s", logged)
+	}
+
+	buf.Reset()
+	a2 := newFakeACP(t, "tool-after-prose")
+	_, _ = a2.Generate(context.Background(), toolsRequest("run", "fixture_update"))
+	logged2 := buf.String()
+	if !strings.Contains(logged2, `after_prose=true`) || strings.Contains(logged2, `schema_reason=`) {
+		t.Fatalf("after-prose rewrite log = %s, want after_prose=true without schema_reason", logged2)
 	}
 }

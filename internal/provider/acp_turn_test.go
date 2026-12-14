@@ -203,3 +203,30 @@ func TestACPKeepsOnlyErrorsClaudeCodeDoesNotRetry(t *testing.T) {
 		})
 	}
 }
+
+// After delivery, endLocked releases t.x (holding req.Contents and attachments) and t.answer so the 2-minute turnGrace cache does not pin decoded conversation trees.
+func TestACPTurnEndLockedReleasesExchangeAndAnswer(t *testing.T) {
+	a := newFakeACP(t, "ok")
+	a.turnGrace = time.Minute
+	if _, err := a.Generate(context.Background(), workflowRequest("release-refs")); err != nil {
+		t.Fatal(err)
+	}
+	a.turnsMu.Lock()
+	if len(a.turns) != 1 {
+		a.turnsMu.Unlock()
+		t.Fatalf("turns=%d, want 1 kept for turnGrace", len(a.turns))
+	}
+	var kept *acpTurn
+	for _, turn := range a.turns {
+		kept = turn
+	}
+	a.turnsMu.Unlock()
+	kept.mu.Lock()
+	defer kept.mu.Unlock()
+	if !kept.ended {
+		t.Fatal("delivered turn must be marked ended")
+	}
+	if kept.x != nil || kept.answer != nil {
+		t.Fatalf("delivered turn retained refs: x=%v answer=%v, want nil", kept.x != nil, kept.answer != nil)
+	}
+}

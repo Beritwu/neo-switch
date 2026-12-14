@@ -281,7 +281,10 @@ func (t *acpTurn) endLocked(answer []*genai.Part, keep bool) {
 		return
 	}
 	t.ended = true
-	t.x.end(answer, keep)
+	x := t.x
+	t.x = nil
+	t.answer = nil
+	x.end(answer, keep)
 }
 
 // read returns the events after the first from, and the state of the turn; changed is closed when there is more.
@@ -366,7 +369,7 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 			if repaired {
 				err = secondMalformed(err)
 				if out.rewrote {
-					x.session.tailFixReminder = false
+					x.session.tailFixKind = ""
 					x.session.consecutiveRepairs++
 					if x.session.consecutiveRepairs+x.session.consecutiveNoEnvelope >= 2 {
 						decoder.exact = false
@@ -375,15 +378,18 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				} else if err == nil && decoder.exact {
 					// Local schema or ephemeral tagged-quote repair confirms the model emitted a JSON tool envelope.
 					x.session.consecutiveNoEnvelope = 0
-					x.session.tailFixReminder = decoder.repairedTail != "" || out.tailFixed != ""
+					x.session.tailFixKind = decoder.repairedTail
+					if x.session.tailFixKind == "" {
+						x.session.tailFixKind = out.tailFixed
+					}
 				}
 			} else if err == nil {
 				if decoder.exact {
 					x.session.consecutiveRepairs = 0
 					x.session.consecutiveNoEnvelope = 0
-					x.session.tailFixReminder = decoder.repairedTail != ""
+					x.session.tailFixKind = decoder.repairedTail
 				} else if decoder.inexactReason == "no_envelope" && decoder.plainProse && !decoder.streamedMismatch && x.session.systemPrompted && x.result.StopReason == acp.StopReasonEndTurn {
-					x.session.tailFixReminder = false
+					x.session.tailFixKind = ""
 					x.session.consecutiveNoEnvelope++
 					if x.session.consecutiveNoEnvelope+x.session.consecutiveRepairs < 2 {
 						decoder.exact = true
