@@ -96,8 +96,8 @@ type acpSession struct {
 	consecutiveRepairs int
 	// consecutiveNoEnvelope counts back-to-back plain-prose turns that omitted the JSON envelope; a single plain-prose slip under systemPrompted keeps the session with a next-turn reminder, while a second consecutive format-drift turn closes the session.
 	consecutiveNoEnvelope int
-	// tailFixReminder is set after a locally repaired closing-punctuation tail (e.g. missing_outer_brace, missing_bracket, missing_brace, extra_bracket) so the next continued turn appends a one-line closing reminder to break in-session drift without closing the session or counting toward consecutiveRepairs.
-	tailFixReminder bool
+	// tailFixKind records the kind of locally repaired closing-punctuation tail (e.g. extra_bracket, extra_brace, extra_closing, missing_outer_brace, missing_bracket, missing_brace) so the next continued turn appends a targeted one-line closing reminder to break in-session drift without closing the session or counting toward consecutiveRepairs.
+	tailFixKind string
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.
@@ -469,6 +469,11 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 				return nil, 0, 0, "expired", baseDetail
 			}
 		}
+		if role == roleOther && s.branch != "" {
+			if m, ok := at[s.branch]; ok && m > 0 {
+				return nil, 0, 0, "expired", baseDetail
+			}
+		}
 	}
 	if len(c.idle) == 0 {
 		return nil, 0, 0, "no_idle", baseDetail
@@ -583,10 +588,13 @@ func (c *acpConn) acquireCompactionForkSource(keys []string, owner, model string
 		default:
 		}
 	}
-	expired := c.expireLocked(time.Now())
+	now := time.Now()
 	var best *acpSession
 	bestSkip := 0
 	for _, s := range c.idle {
+		if now.Sub(s.idleSince) > idleTimeoutFor(s) {
+			continue
+		}
 		if s.model != model || (s.owner != owner && s.owner != "") {
 			continue
 		}
@@ -600,16 +608,10 @@ func (c *acpConn) acquireCompactionForkSource(keys []string, owner, model string
 	}
 	if best == nil {
 		c.mu.Unlock()
-		if len(expired) > 0 {
-			go c.closeSessions(expired)
-		}
 		return nil, 0, 0, nil
 	}
 	best.forking++
 	c.mu.Unlock()
-	if len(expired) > 0 {
-		go c.closeSessions(expired)
-	}
 	release := func() {
 		c.mu.Lock()
 		best.forking--
@@ -799,17 +801,16 @@ func (c *acpConn) keepSession(s *acpSession) {
 	go c.closeSessions(closing)
 }
 
-// touchMain refreshes idleSince on the newest idle main-thread session per model belonging to ccSession, keeping a parent session alive while its workflow agents or subagents run past acpIdleTimeout. Expired sessions are pruned first so an already-expired session is never resurrected.
+// touchMain refreshes idleSince on the newest live idle main-thread session per model belonging to ccSession, keeping a parent session alive while its workflow agents or subagents run past acpIdleTimeout. Already-expired sessions are skipped without pruning c.idle so subsequent claimWithRoles still sees and reports reuse_miss=expired and expired_idle accurately.
 func (c *acpConn) touchMain(ccSession string) {
 	if ccSession == "" {
 		return
 	}
 	now := time.Now()
 	c.mu.Lock()
-	expired := c.expireLocked(now)
 	newest := make(map[string]*acpSession)
 	for _, s := range c.idle {
-		if s.main && s.ccSession == ccSession {
+		if s.main && s.ccSession == ccSession && now.Sub(s.idleSince) <= idleTimeoutFor(s) {
 			if cur := newest[s.model]; cur == nil || s.idleSince.After(cur.idleSince) {
 				newest[s.model] = s
 			}
@@ -819,9 +820,16 @@ func (c *acpConn) touchMain(ccSession string) {
 		s.idleSince = now
 	}
 	c.mu.Unlock()
-	if len(expired) > 0 {
-		go c.closeSessions(expired)
+}
+
+// allIdleExpiredLocked reports whether every session currently in c.idle is unpinned and past its idle TTL. It is read-only so callers can check recycle eligibility without pruning c.idle before claimWithRoles.
+func (c *acpConn) allIdleExpiredLocked(now time.Time) bool {
+	for _, s := range c.idle {
+		if s.forking > 0 || now.Sub(s.idleSince) <= idleTimeoutFor(s) {
+			return false
+		}
 	}
+	return true
 }
 
 func idleTimeoutFor(s *acpSession) time.Duration {

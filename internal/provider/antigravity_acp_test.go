@@ -704,6 +704,14 @@ func runFakeACP(mode string) {
 					hasReminder := strings.Contains(text, "close the JSON envelope completely")
 					p.answer = fmt.Sprintf(`{"text":"prompt=%d reminder=%v"}`, sessionPrompts[p.sid], hasReminder)
 				}
+			case "tail-fix-extra-bracket":
+				switch sessionPrompts[p.sid] {
+				case 1:
+					p.answer = `{"tool_use":{"name":"Read","input":{"file_path":"a.go"}}]}`
+				default:
+					hasExtraBracketReminder := strings.Contains(text, `ended with an extra "]" on an object`)
+					p.answer = fmt.Sprintf(`{"text":"prompt=%d extra_bracket_reminder=%v"}`, sessionPrompts[p.sid], hasExtraBracketReminder)
+				}
 			case "thought":
 				p.thought = "First thought.| Second thought."
 				p.answer = fmt.Sprintf(`{"text":"%s %d"}`, p.sid, sessionPrompts[p.sid])
@@ -1084,7 +1092,7 @@ func TestACPListModelsReadsSessionModelOption(t *testing.T) {
 				t.Fatalf("models %v, want %v in agy's order", got, fakeModels)
 			}
 			// Listing uses its own agy and must not leave a shared connection behind.
-			if a.conn != nil {
+			if a.conn != nil || a.ephemeralConn != nil {
 				t.Fatal("ListModels kept an agy connection open")
 			}
 		})

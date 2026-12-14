@@ -30,7 +30,7 @@ const acpPromptBudget = 150_000
 // acpAnswerInstructions open the prompt the model answers, or are the session system prompt when agy advertises _meta.antigravity.systemPrompt.append. agy keeps the start of a prompt, so they come first.
 //
 // They are the only text NeoSwitch puts in the session system prompt. Claude Code's own system instructions and tool definitions always travel in the prompt: Antigravity refuses any turn whose system prompt carries a line Claude Code identifies itself with (its billing header, "You are Claude Code, Anthropic's official CLI for Claude.", the Agent SDK identity line), answering a 429 "Resource has been exhausted (e.g. check quota)" however much quota is left, while the same text in the prompt passes (agy 1.5.18, 2026-11-27). NeoSwitch neither removes nor rewrites those lines.
-const acpAnswerInstructions = "Act as the language model for Claude Code. " + ModelIdentity + " Return exactly one JSON object and no markdown. For a normal answer use {\"text\":\"...\"}. To invoke one or more of the supplied Claude Code tools use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} (include multiple entries to run independent tools in parallel, or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}} for a single call, optionally with \"text\"). Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\. Do not use ACP tools, edit files, or run commands yourself.\n\n"
+const acpAnswerInstructions = "Act as the language model for Claude Code. " + ModelIdentity + " Return exactly one JSON object and no markdown. For a normal answer use {\"text\":\"...\"}. To invoke one or more of the supplied Claude Code tools use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} (include multiple entries to run independent tools in parallel, optionally with \"text\"). Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\. Do not use ACP tools, edit files, or run commands yourself.\n\n"
 
 // acpPiece is prompt text with the images that belong to it.
 type acpPiece struct {
@@ -634,7 +634,7 @@ type answerParseDetail struct {
 	envelopeKind   string
 }
 
-// classifyNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope and returns a static, content-free classification explaining why it was accepted or rejected, excluding fenced blocks, leading backticks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment.
+// classifyNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope and returns a static, content-free classification explaining why it was accepted or rejected, excluding fenced blocks, multi-backtick/unclosed/JSON-like backticks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment. Plain prose opening with a closed single-backtick inline code span (such as “ `acp_session.go` was updated. “) is accepted.
 func classifyNoEnvelope(raw string) (bool, string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -643,11 +643,16 @@ func classifyNoEnvelope(raw string) (bool, string) {
 	if strings.HasPrefix(trimmed, "```") {
 		return false, "starts_with_fence"
 	}
+	if strings.HasPrefix(trimmed, "``") {
+		return false, "starts_with_backtick"
+	}
 	switch trimmed[0] {
 	case '{':
 		return false, "starts_with_brace"
 	case '`':
-		return false, "starts_with_backtick"
+		if !isLeadingInlineCodeProse(trimmed) {
+			return false, "starts_with_backtick"
+		}
 	case '[':
 		return false, "starts_with_bracket"
 	case '"':
@@ -659,6 +664,19 @@ func classifyNoEnvelope(raw string) (bool, string) {
 		}
 	}
 	return true, "plain_prose"
+}
+
+// isLeadingInlineCodeProse reports whether trimmed (starting with a single '`') opens with a closed inline code span on the first line whose content does not start with JSON delimiters '{' or '['.
+func isLeadingInlineCodeProse(trimmed string) bool {
+	if len(trimmed) < 3 || trimmed[0] != '`' || trimmed[1] == '`' || trimmed[1] == '{' || trimmed[1] == '[' {
+		return false
+	}
+	firstLine := trimmed[1:]
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	closeIdx := strings.IndexByte(firstLine, '`')
+	return closeIdx > 0
 }
 
 // isPlainProseNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope.
@@ -674,30 +692,172 @@ var (
 	toolUsesObjectStart = regexp.MustCompile(`^\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*)?"tool_uses?"\s*:\s*\{`)
 	// toolUsesMissingBraceTail matches a tool_uses array ending in `]}` where one closing brace may be missing before `]`.
 	toolUsesMissingBraceTail = regexp.MustCompile(`(\]\s*\})\s*$`)
+	// toolUsesExtraBraceTail matches a tool_uses array ending in `}]}` where one stray closing brace may precede `]}`.
+	toolUsesExtraBraceTail = regexp.MustCompile(`(\})\s*\]\s*\}\s*$`)
 	// toolUsesMissingBracketTail matches a tool_uses array ending in `}}` (covering both name-first `}}}` and input-first `,"name":"..."}}`) where the closing `]` may be missing before the final `}`.
 	toolUsesMissingBracketTail = regexp.MustCompile(`\}\s*(\})\s*$`)
 	// toolUsesExtraBracketTail matches a tool_use(s) object ending in `}]}` where an unmatched `]` was written before the final `}`.
 	toolUsesExtraBracketTail = regexp.MustCompile(`\}\s*(\])\s*\}\s*$`)
 )
 
-// repairToolUsesArrayTail fixes a single bracket slip at the end of a tool envelope: a missing `}` before `]}` (`}]}` -> `}}]}`) or missing `]` before the final `}` (`}}}` or input-first `,"name":"..."}}` -> `...}]}`) on a `tool_uses:[...]` array, or an unmatched `]` before the final `}` (`}]}` -> `}}`) on a `tool_use(s):{...}` object. Callers must verify the repaired string decodes cleanly as one complete envelope with valid tool calls.
-func repairToolUsesArrayTail(s string) (fixed, kind string, ok bool) {
+type tailRepairCandidate struct {
+	fixed string
+	kind  string
+}
+
+// toolUsesArrayTailCandidates returns candidate single-punctuation tail fixes at the end of a tool envelope: a missing `}` before `]}` (`missing_brace`), a stray `}` before `]}` (`extra_brace`), or a missing `]` before the final `}` (`missing_bracket`) on a `tool_uses:[...]` array, or an unmatched `]` before the final `}` (`extra_bracket`) on a `tool_use(s):{...}` object. Callers must verify a candidate decodes cleanly with validToolCallsEnvelope and strictToolCallsEnvelope.
+func toolUsesArrayTailCandidates(s string) []tailRepairCandidate {
 	trimmed := strings.TrimSpace(s)
 	if toolUsesArrayStart.MatchString(trimmed) {
+		var out []tailRepairCandidate
 		if loc := toolUsesMissingBraceTail.FindStringSubmatchIndex(trimmed); loc != nil {
-			return trimmed[:loc[2]] + "}" + trimmed[loc[2]:], "missing_brace", true
+			out = append(out, tailRepairCandidate{fixed: trimmed[:loc[2]] + "}" + trimmed[loc[2]:], kind: "missing_brace"})
+		}
+		if loc := toolUsesExtraBraceTail.FindStringSubmatchIndex(trimmed); loc != nil {
+			out = append(out, tailRepairCandidate{fixed: trimmed[:loc[2]] + trimmed[loc[3]:], kind: "extra_brace"})
 		}
 		if loc := toolUsesMissingBracketTail.FindStringSubmatchIndex(trimmed); loc != nil {
-			return trimmed[:loc[2]] + "]" + trimmed[loc[2]:], "missing_bracket", true
+			out = append(out, tailRepairCandidate{fixed: trimmed[:loc[2]] + "]" + trimmed[loc[2]:], kind: "missing_bracket"})
 		}
-		return "", "", false
+		return out
 	}
 	if toolUsesObjectStart.MatchString(trimmed) {
 		if loc := toolUsesExtraBracketTail.FindStringSubmatchIndex(trimmed); loc != nil {
-			return trimmed[:loc[2]] + trimmed[loc[3]:], "extra_bracket", true
+			return []tailRepairCandidate{{fixed: trimmed[:loc[2]] + trimmed[loc[3]:], kind: "extra_bracket"}}
 		}
 	}
-	return "", "", false
+	return nil
+}
+
+// strictToolCallsEnvelope verifies that raw is a single JSON object whose top-level keys are unique and limited to {"text", "tool_use", "tool_uses"} and whose tool call objects each have unique keys limited to {"name", "input"}. This prevents locally tail-repaired envelopes (especially extra_brace) from silently discarding unknown or duplicate keys smuggled by an unescaped quote inside a tool input.
+func strictToolCallsEnvelope(raw string) bool {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seenTop := make(map[string]struct{}, 3)
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return false
+		}
+		if _, dup := seenTop[key]; dup {
+			return false
+		}
+		seenTop[key] = struct{}{}
+		switch key {
+		case "text":
+			var s string
+			if err := dec.Decode(&s); err != nil {
+				return false
+			}
+		case "tool_use", "tool_uses":
+			var rawCalls json.RawMessage
+			if err := dec.Decode(&rawCalls); err != nil {
+				return false
+			}
+			if !strictRawToolCalls(rawCalls) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return false
+	}
+	_, err = dec.Token()
+	return errors.Is(err, io.EOF)
+}
+
+func strictRawToolCalls(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return true
+	}
+	switch trimmed[0] {
+	case '{':
+		return strictToolCallObject(trimmed)
+	case '[':
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('[') {
+			return false
+		}
+		for dec.More() {
+			var elem json.RawMessage
+			if err := dec.Decode(&elem); err != nil {
+				return false
+			}
+			if !strictToolCallObject(string(elem)) {
+				return false
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim(']') {
+			return false
+		}
+		_, err = dec.Token()
+		return errors.Is(err, io.EOF)
+	default:
+		return false
+	}
+}
+
+func strictToolCallObject(raw string) bool {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]struct{}, 2)
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return false
+		}
+		if _, dup := seen[key]; dup {
+			return false
+		}
+		seen[key] = struct{}{}
+		switch key {
+		case "name":
+			var name string
+			if err := dec.Decode(&name); err != nil || strings.TrimSpace(name) == "" {
+				return false
+			}
+		case "input":
+			var rawInput json.RawMessage
+			if err := dec.Decode(&rawInput); err != nil {
+				return false
+			}
+			trimmed := strings.TrimSpace(string(rawInput))
+			if trimmed != "" && trimmed != "null" {
+				var input map[string]any
+				if json.Unmarshal([]byte(trimmed), &input) != nil {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return false
+	}
+	_, err = dec.Token()
+	return errors.Is(err, io.EOF)
 }
 
 // repairToolEnvelopeMissingOuterBrace recovers a single missing final `}` at EOF on a complete tool envelope whose inner `tool_uses:[...]` array already closed with `]` or whose inner `tool_use(s):{...}` object already closed with `}`. Callers must run this only on end_turn without an unclosed code fence and verify the result decodes cleanly as one complete envelope with valid tool calls.
@@ -764,17 +924,19 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 		var err error
 		envelopes, complete, trailing, err = decodeEnvelopes(repaired)
 		if len(envelopes) == 0 {
-			var fixed, kind string
-			var ok bool
+			var candidates []tailRepairCandidate
 			if !errors.Is(err, io.ErrUnexpectedEOF) {
-				fixed, kind, ok = repairToolUsesArrayTail(repaired)
+				candidates = toolUsesArrayTailCandidates(repaired)
 			} else if stopReason == acp.StopReasonEndTurn && !hasUnclosedCodeFence(raw) {
-				fixed, kind, ok = repairToolEnvelopeMissingOuterBrace(repaired)
+				if fixed, kind, ok := repairToolEnvelopeMissingOuterBrace(repaired); ok {
+					candidates = []tailRepairCandidate{{fixed: fixed, kind: kind}}
+				}
 			}
-			if ok {
-				if fixedEnvelopes, fixedComplete, fixedTrailing, fixedErr := decodeEnvelopes(fixed); fixedErr == nil && fixedComplete && len(fixedEnvelopes) == 1 && validToolCallsEnvelope(fixedEnvelopes[0]) {
+			for _, cand := range candidates {
+				if fixedEnvelopes, fixedComplete, fixedTrailing, fixedErr := decodeEnvelopes(cand.fixed); fixedErr == nil && fixedComplete && len(fixedEnvelopes) == 1 && validToolCallsEnvelope(fixedEnvelopes[0]) && strictToolCallsEnvelope(cand.fixed) {
 					envelopes, complete, trailing, err = fixedEnvelopes, true, fixedTrailing, nil
-					repairedTail = kind
+					repairedTail = cand.kind
+					break
 				}
 			}
 		}

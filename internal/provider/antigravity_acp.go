@@ -32,7 +32,7 @@ import (
 
 // AntigravityACP uses the official agy ACP server as the upstream model session. It never reads Antigravity credentials: agy resolves its own OAuth profile from the platform keyring.
 //
-// One agy process serves every request. agy runs sessions concurrently, so parallel Claude Code requests (subagents, background calls, several sessions sharing the daemon) do not queue behind each other. A request continues the session that holds its conversation when there is one, and otherwise gets a new session (see acp_session.go).
+// Two agy processes can serve the daemon: a main stateful process (conn, guarded by mu) keeps reusable conversation sessions across turns, and an on-demand ephemeral process (ephemeralConn, guarded by ephMu) handles stateless one-shot Auto Mode safety checks. Isolating high-frequency ephemeral sessions prevents agy's per-session FD and memory retention from bloating the main process or evicting live idle sessions when recycling. agy runs sessions concurrently, so parallel Claude Code requests do not queue behind each other (see acp_session.go).
 type AntigravityACP struct {
 	path  string
 	agent string
@@ -44,6 +44,21 @@ type AntigravityACP struct {
 
 	mu   sync.Mutex
 	conn *acpConn
+
+	// ephMu guards ephemeralConn independently from mu so ephemeral cold-starts and recycles never block main-thread turns.
+	ephMu         sync.Mutex
+	ephemeralConn *acpConn
+
+	// draining tracks retired acpConns still finishing in-flight requests so Close() terminates them too.
+	drainingMu sync.Mutex
+	draining   map[*acpConn]struct{}
+
+	// warnMu deduplicates missing background/safeguard model warnings per sign-in across ephemeral connection recycles.
+	warnMu              sync.Mutex
+	bgWarned            bool
+	bgWarnedSignIn      time.Time
+	safeguardWarned     bool
+	safeguardWarnSignIn time.Time
 
 	// turns are the answers a retry of their request can still join (see acpTurn); turnGrace is how long one is kept with no request waiting, 0 to end each answer with its request.
 	turnsMu   sync.Mutex
@@ -198,14 +213,38 @@ func (a *AntigravityACP) ListModels(ctx context.Context) ([]string, error) {
 
 func (a *AntigravityACP) Close() error {
 	a.dropTurns()
+	var errs []error
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.conn == nil {
-		return nil
-	}
-	err := a.conn.close()
+	mainConn := a.conn
 	a.conn = nil
-	return err
+	a.mu.Unlock()
+	if mainConn != nil {
+		if err := mainConn.close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	a.ephMu.Lock()
+	ephConn := a.ephemeralConn
+	a.ephemeralConn = nil
+	a.ephMu.Unlock()
+	if ephConn != nil {
+		if err := ephConn.close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	a.drainingMu.Lock()
+	draining := make([]*acpConn, 0, len(a.draining))
+	for c := range a.draining {
+		draining = append(draining, c)
+	}
+	clear(a.draining)
+	a.drainingMu.Unlock()
+	for _, c := range draining {
+		if err := c.close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Generate runs one request and returns the complete answer. It waits for the request's turn (see acpTurn), which a retry of the same request joins.
@@ -282,11 +321,23 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 	if a.unguarded.Load() {
 		return nil, unguardedError
 	}
-	c, err := a.connection(ctx)
-	if err != nil {
-		return nil, err
+	var (
+		c   *acpConn
+		err error
+	)
+	if req.Origin.AutoModeCheck {
+		c, err = a.ephemeralConnection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		a.touchMainSession(req.Origin.Session)
+	} else {
+		c, err = a.connection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.touchMain(req.Origin.Session)
 	}
-	c.touchMain(req.Origin.Session)
 	reqModel, reqModelKind := a.requestSessionModel(c, req)
 	x := &acpExchange{
 		c:         c,
@@ -469,10 +520,10 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 }
 
 // acpToolUseRepair asks a session whose answer was a malformed tool call to write it again; %s is what was wrong.
-const acpToolUseRepair = "Your last answer started a tool call but was not valid JSON (%s), so Claude Code could not run it. Write the same answer again as exactly one JSON object and no markdown: {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, optionally with \"text\". Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
+const acpToolUseRepair = "Your last answer started a tool call but was not valid JSON (%s), so Claude Code could not run it. Write the same answer again as exactly one JSON object and no markdown: {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]}, optionally with \"text\". Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
 // acpProseToolUseRepair asks a session that wrote a tool call after plain text to write the answer again as one envelope. The model may have meant the call only as an example, so it may also answer with text alone.
-const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} or {\"tool_use\":{\"name\":\"tool name\",\"input\":{...}}}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
+const acpProseToolUseRepair = "Your last answer put a tool call after plain text instead of inside the JSON object, so Claude Code could not run it. Write the same answer again as exactly one JSON object, with no prose or markdown outside it. If you intended to invoke a tool, use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]}, with your text in \"text\". If you intended only to explain or show an example, put the entire answer in {\"text\":\"...\"} and do not invoke a tool. Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\.\n\n"
 
 // repairToolUse recovers a malformed tool call and passes the repaired answer to onText. It returns rewroteSession=true only when it prompted x.session to rewrite the call, so callers do not penalize sessions for local schema or ephemeral tagged-quote repairs that never touched x.session, and tailFixed naming any structural closing-punctuation fix applied locally so the next turn reminds the session to close envelopes cleanly. Stray quotes whose place the tool's parameters settle are escaped first, with no model (acp_schema_repair.go), including anchored missing-outer-brace compound cases on end_turn without an unclosed code fence. For large non-truncated JSON syntax errors, it next tries boundary-verified multi-tool schema repair and fast tagged-quote disambiguation in an isolated ephemeral session; otherwise it falls back to asking the same session to rewrite the call at low thinking whenever the session's default thought level can be restored (or for background requests). Like run, it closes the session and releases agy when it fails.
 func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req translate.Request, rawAnswer string, names map[string]struct{}, malformed *malformedToolUseError, onText func(string)) (bool, string, error) {
@@ -554,8 +605,19 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		repairLevel = acp.SessionConfigValueId("low")
 	}
 	rewriteArgs := []any{"bytes", len(rawAnswer), "level", repairLevel, "error", malformed.cause}
+	if malformed.afterProse {
+		rewriteArgs = append(rewriteArgs, "after_prose", true)
+	} else if reason != "" {
+		rewriteArgs = append(rewriteArgs, "schema_reason", reason)
+		if multiReason != "" {
+			rewriteArgs = append(rewriteArgs, "multi_reason", multiReason)
+		}
+	}
+	var synErr *json.SyntaxError
 	if errors.Is(malformed.cause, io.ErrUnexpectedEOF) {
 		rewriteArgs = append(rewriteArgs, "tail_shape", schemaTailShape(rawAnswer), "stop_reason", x.result.StopReason)
+	} else if errors.As(malformed.cause, &synErr) {
+		rewriteArgs = append(rewriteArgs, "tail_shape", schemaTailShape(rawAnswer))
 	}
 	acpLogger.Warn("Antigravity answered with a malformed tool call; asking it to write the call again", rewriteArgs...)
 	repair := fmt.Sprintf(acpToolUseRepair, malformed.cause)
@@ -599,8 +661,27 @@ const acpCompactionSkipMany = "The conversation so far is in the previous messag
 // acpEnvelopeReminder nudges a continued session back to the JSON envelope format after a single plain-prose answer.
 const acpEnvelopeReminder = "Reminder: return exactly one JSON object and no markdown ({\"text\":\"...\"} or {\"tool_uses\":[...]}).\n\n"
 
-// acpTailFixReminder nudges a continued session to close its outer JSON brackets/braces cleanly after a locally repaired tail (e.g. missing outer `}`), breaking in-session self-reinforcement without closing the session.
+// acpTailFixReminder nudges a continued session to close its outer JSON brackets/braces cleanly after a locally repaired missing-punctuation tail, breaking in-session self-reinforcement without closing the session.
 const acpTailFixReminder = "Reminder: close the JSON envelope completely, matching every \"[\" and \"{\" through the final \"}\".\n\n"
+
+// acpExtraBracketTailFixReminder nudges a session that appended a stray "]" onto a tool_use object back to the canonical tool_uses array envelope.
+const acpExtraBracketTailFixReminder = "Reminder: your last tool call ended with an extra \"]\" on an object. Use {\"tool_uses\":[{\"name\":\"...\",\"input\":{...}}]} (array with \"[\" and \"]\") and never append \"]\" to an object.\n\n"
+
+// acpExtraClosingTailFixReminder nudges a session that emitted extra closing punctuation (e.g. extra_brace or extra_closing) back to clean envelope closure.
+const acpExtraClosingTailFixReminder = "Reminder: your last tool call had extra closing punctuation at the end. Close the JSON envelope cleanly, matching every \"[\" and \"{\" with no extra trailing \"}\" or \"]\".\n\n"
+
+func tailFixReminderFor(kind string) string {
+	switch kind {
+	case "":
+		return ""
+	case "extra_bracket":
+		return acpExtraBracketTailFixReminder
+	case "extra_brace", "extra_closing":
+		return acpExtraClosingTailFixReminder
+	default:
+		return acpTailFixReminder
+	}
+}
 
 func (a *AntigravityACP) requestSessionModel(c *acpConn, req translate.Request) (string, sessionModelKind) {
 	if req.Origin.AutoModeCheck && req.WebSearch == nil {
@@ -644,8 +725,8 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		}
 		if sess.consecutiveNoEnvelope > 0 {
 			continued += acpEnvelopeReminder
-		} else if sess.tailFixReminder {
-			continued += acpTailFixReminder
+		} else if reminder := tailFixReminderFor(sess.tailFixKind); reminder != "" {
+			continued += reminder
 		}
 		rawSystemToSend := rawSystem
 		systemAppended := false
@@ -908,7 +989,7 @@ func isUnknownModelRPCError(err error) bool {
 // configureSessionModel validates and selects model on a newly created or forked session, updating its config options and default thought level.
 func (a *AntigravityACP) configureSessionModel(ctx context.Context, c *acpConn, s *acpSession, model string, kind sessionModelKind) error {
 	offered := modelIDs(s.options)
-	resolvedBg, _ := c.resolveBackground(offered, a.model, a.backgroundCandidates())
+	resolvedBg, _ := c.resolveBackgroundWithWarn(offered, a.model, a.backgroundCandidates(), a.shouldWarnBackgroundMissing)
 	switch kind {
 	case sessionModelBackground:
 		if len(offered) > 0 {
@@ -924,7 +1005,7 @@ func (a *AntigravityACP) configureSessionModel(ctx context.Context, c *acpConn, 
 			if resolvedBg != "" {
 				fallback = resolvedBg
 			}
-			c.warnMissingSafeguardModel(model, offered, fallback)
+			a.warnMissingSafeguardModel(model, offered, fallback)
 			model = fallback
 		}
 	}
@@ -975,6 +1056,7 @@ func (a *AntigravityACP) newSession(ctx context.Context, c *acpConn, model, syst
 	if session.SessionId == "" {
 		return nil, errors.New("Antigravity ACP returned no session ID")
 	}
+	c.sessionsCreated.Add(1)
 	s := &acpSession{id: session.SessionId, options: session.ConfigOptions, systemPrompted: systemPrompted}
 	if err := a.configureSessionModel(ctx, c, s, model, kind); err != nil {
 		return nil, err
@@ -1002,6 +1084,7 @@ func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSe
 	if forked.SessionId == "" {
 		return nil, errors.New("Antigravity ACP fork returned no session ID")
 	}
+	c.sessionsCreated.Add(1)
 	s := &acpSession{
 		id:                    forked.SessionId,
 		options:               forked.ConfigOptions,
@@ -1015,7 +1098,7 @@ func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSe
 		prefixHashes:          slices.Clone(src.prefixHashes),
 		branchMsgs:            src.branchMsgs,
 		consecutiveNoEnvelope: src.consecutiveNoEnvelope,
-		tailFixReminder:       src.tailFixReminder,
+		tailFixKind:           src.tailFixKind,
 	}
 	if err := a.configureSessionModel(forkCtx, c, s, model, kind); err != nil {
 		return nil, err
@@ -1330,7 +1413,7 @@ func (a *AntigravityACP) checkGuard(c *acpConn, s *acpSession) error {
 	if decisions := guardDecisions(c.workspace, string(s.id)); decisions < calls {
 		a.unguarded.Store(true)
 		acpLogger.Error("Antigravity ran a tool without NeoSwitch's tool guard; the Antigravity route is stopped", "error", errUnguarded, "tool_calls", calls, "decisions", decisions, "workspace", c.workspace)
-		a.discard(c)
+		a.discardAll(c)
 		return unguardedError
 	}
 	return nil
@@ -1365,23 +1448,143 @@ func (a *AntigravityACP) signedOut(cause error) error {
 	return a.unavailable(cause)
 }
 
-// connection returns the running agy, starting and initializing one when there is none or the previous one exited.
-func (a *AntigravityACP) connection(ctx context.Context) (*acpConn, error) {
+var (
+	// ephemeralMaxSessions caps sessions created on one ephemeral agy process before graceful retirement.
+	ephemeralMaxSessions int64 = 100
+	// ephemeralIdleTimeout closes an idle ephemeral agy process so idle or non-Auto-Mode periods hold zero extra RAM.
+	ephemeralIdleTimeout = 10 * time.Minute
+	// mainIdleRecycleMinSessions is the minimum session count before an idle main agy whose sessions have all expired is recycled.
+	mainIdleRecycleMinSessions int64 = 100
+	// mainHardMaxSessions bounds total sessions created on one main agy process so leaked FDs stay well below macOS defaults.
+	mainHardMaxSessions int64 = 300
+	// mainIdleCloseDelay closes an idle main agy once all main sessions have expired and sessionsCreated >= mainIdleRecycleMinSessions.
+	mainIdleCloseDelay = acpMainIdleTimeout + time.Minute
+)
+
+func (a *AntigravityACP) signedInStamp() time.Time {
+	if a.SignedInAt == nil {
+		return time.Time{}
+	}
+	return a.SignedInAt()
+}
+
+func (a *AntigravityACP) trackDraining(c *acpConn) {
+	a.drainingMu.Lock()
+	if a.draining == nil {
+		a.draining = make(map[*acpConn]struct{})
+	}
+	a.draining[c] = struct{}{}
+	a.drainingMu.Unlock()
+}
+
+func (a *AntigravityACP) untrackDraining(c *acpConn) {
+	a.drainingMu.Lock()
+	delete(a.draining, c)
+	a.drainingMu.Unlock()
+}
+
+func (a *AntigravityACP) retireConn(c *acpConn) {
+	a.trackDraining(c)
+	c.retire()
+}
+
+func (a *AntigravityACP) touchMainSession(ccSession string) {
+	if ccSession == "" {
+		return
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.conn != nil {
+	mainConn := a.conn
+	a.mu.Unlock()
+	if mainConn != nil {
+		mainConn.touchMain(ccSession)
+	}
+}
+
+// connection returns the running main stateful agy, starting and initializing one when there is none, the previous one exited, sign-in changed, or recycle thresholds were met.
+func (a *AntigravityACP) connection(ctx context.Context) (*acpConn, error) {
+	return a.acquireSlot(ctx, &a.mu, &a.conn, func(c *acpConn, now time.Time) bool {
+		created := c.sessionsCreated.Load()
+		if mainHardMaxSessions > 0 && created >= mainHardMaxSessions {
+			return true
+		}
+		if mainIdleRecycleMinSessions > 0 && created >= mainIdleRecycleMinSessions {
+			c.mu.Lock()
+			recycle := c.active == 0 && c.allIdleExpiredLocked(now)
+			c.mu.Unlock()
+			return recycle
+		}
+		return false
+	}, mainIdleCloseDelay, func(target *acpConn, gen uint64) {
+		a.mu.Lock()
+		if a.conn != target {
+			a.mu.Unlock()
+			return
+		}
+		now := time.Now()
+		target.mu.Lock()
+		if target.retired || target.active != 0 || target.idleGen != gen || (mainIdleRecycleMinSessions > 0 && target.sessionsCreated.Load() < mainIdleRecycleMinSessions) || !target.allIdleExpiredLocked(now) {
+			target.mu.Unlock()
+			a.mu.Unlock()
+			return
+		}
+		target.retired = true
+		if target.idleTimer != nil {
+			target.idleTimer.Stop()
+			target.idleTimer = nil
+		}
+		target.mu.Unlock()
+		a.conn = nil
+		a.mu.Unlock()
+		_ = target.close()
+	})
+}
+
+// ephemeralConnection returns the dedicated recyclable agy used for stateless one-shot Auto Mode safety checks.
+func (a *AntigravityACP) ephemeralConnection(ctx context.Context) (*acpConn, error) {
+	return a.acquireSlot(ctx, &a.ephMu, &a.ephemeralConn, func(c *acpConn, _ time.Time) bool {
+		return ephemeralMaxSessions > 0 && c.sessionsCreated.Load() >= ephemeralMaxSessions
+	}, ephemeralIdleTimeout, func(target *acpConn, gen uint64) {
+		a.ephMu.Lock()
+		if a.ephemeralConn != target {
+			a.ephMu.Unlock()
+			return
+		}
+		target.mu.Lock()
+		if target.retired || target.active != 0 || target.idleGen != gen {
+			target.mu.Unlock()
+			a.ephMu.Unlock()
+			return
+		}
+		target.retired = true
+		if target.idleTimer != nil {
+			target.idleTimer.Stop()
+			target.idleTimer = nil
+		}
+		target.mu.Unlock()
+		a.ephemeralConn = nil
+		a.ephMu.Unlock()
+		_ = target.close()
+	})
+}
+
+func (a *AntigravityACP) acquireSlot(ctx context.Context, slotMu *sync.Mutex, slot **acpConn, shouldRecycle func(*acpConn, time.Time) bool, idleTimeout time.Duration, onIdle func(*acpConn, uint64)) (*acpConn, error) {
+	slotMu.Lock()
+	defer slotMu.Unlock()
+	if c := *slot; c != nil {
 		select {
-		case <-a.conn.conn.Done():
-			_ = a.conn.close()
-			a.conn = nil
+		case <-c.conn.Done():
+			*slot = nil
+			_ = c.close()
 		default:
-			if a.SignedInAt == nil || !a.conn.started.Before(a.SignedInAt()) {
-				a.conn.acquire()
-				return a.conn, nil
+			signedIn := a.signedInStamp()
+			needsSignInRetire := !signedIn.IsZero() && c.started.Before(signedIn)
+			if !needsSignInRetire && (shouldRecycle == nil || !shouldRecycle(c, time.Now())) {
+				c.acquire()
+				return c, nil
 			}
-			// Requests already on it finish with the sign-in they started with.
-			a.conn.retire()
-			a.conn = nil
+			// Requests already on it finish cleanly; an idle connection exits before the replacement starts.
+			*slot = nil
+			a.retireConn(c)
 		}
 	}
 	c, err := startACP(a.path, a.agent, a.cwd)
@@ -1399,7 +1602,10 @@ func (a *AntigravityACP) connection(ctx context.Context) (*acpConn, error) {
 	c.imagePrompts = init.AgentCapabilities.PromptCapabilities.Image
 	c.systemPromptAppend = supportsSystemPromptAppend(init)
 	c.sessionFork = init.AgentCapabilities.SessionCapabilities.Fork != nil
-	a.conn = c
+	c.idleTimeout = idleTimeout
+	c.onIdle = onIdle
+	c.onClose = a.untrackDraining
+	*slot = c
 	c.acquire()
 	return c, nil
 }
@@ -1417,14 +1623,40 @@ func supportsSystemPromptAppend(init acp.InitializeResponse) bool {
 	return check(init.AgentCapabilities.Meta) || check(init.Meta)
 }
 
-// discard stops c if it is still the current connection; requests already holding it fail and the next request starts a new agy.
+// discard stops c if it is still the current main or ephemeral connection; requests already holding it fail and the next request starts a new agy.
 func (a *AntigravityACP) discard(c *acpConn) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.conn == c {
 		a.conn = nil
 	}
+	a.mu.Unlock()
+	a.ephMu.Lock()
+	if a.ephemeralConn == c {
+		a.ephemeralConn = nil
+	}
+	a.ephMu.Unlock()
 	_ = c.close()
+}
+
+// discardAll stops both the main and ephemeral connections (plus c if already rotated), used when checkGuard stops the Antigravity route permanently.
+func (a *AntigravityACP) discardAll(c *acpConn) {
+	a.mu.Lock()
+	mainConn := a.conn
+	a.conn = nil
+	a.mu.Unlock()
+	a.ephMu.Lock()
+	ephConn := a.ephemeralConn
+	a.ephemeralConn = nil
+	a.ephMu.Unlock()
+	if mainConn != nil {
+		_ = mainConn.close()
+	}
+	if ephConn != nil && ephConn != mainConn {
+		_ = ephConn.close()
+	}
+	if c != nil && c != mainConn && c != ephConn {
+		_ = c.close()
+	}
 }
 
 // acpInitializeTimeout bounds the ACP handshake with a new agy. A working agy answers it at once; one that hangs (a broken update, a prompt waiting for input) would otherwise hold the request silently for the whole upstream timeout. Generation itself is not limited by it.
@@ -1535,11 +1767,18 @@ type acpConn struct {
 	active       int
 	activeOwners map[string]int
 	retired      bool
+	// idleGen and idleTimer coordinate idle process shutdown without ABA races against acquire/release.
+	idleGen     uint64
+	idleTimer   *time.Timer
+	idleTimeout time.Duration
+	onIdle      func(*acpConn, uint64)
+	onClose     func(*acpConn)
 	// bgResolved, bgModel, bgMissing cache the resolved background model for this agy process/account, resetting cleanly on restart or account switch.
-	bgResolved      bool
-	bgModel         string
-	bgMissing       bool
-	safeguardWarned bool
+	bgResolved bool
+	bgModel    string
+	bgMissing  bool
+	// sessionsCreated counts every session/new and session/fork issued to this agy process to bound per-session FD and heap retention.
+	sessionsCreated atomic.Int64
 	// lastUpdate is when agy last sent a session update for any session, in Unix nanoseconds; zero means never.
 	lastUpdate atomic.Int64
 
@@ -1617,10 +1856,22 @@ func (c *acpConn) initialize(ctx context.Context, capabilities acp.ClientCapabil
 
 func (c *acpConn) close() error {
 	c.closeOnce.Do(func() {
-		if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			c.closeErr = err
+		c.mu.Lock()
+		if c.idleTimer != nil {
+			c.idleTimer.Stop()
+			c.idleTimer = nil
 		}
-		_ = c.cmd.Wait()
+		onClose := c.onClose
+		c.mu.Unlock()
+		if c.cmd != nil && c.cmd.Process != nil {
+			if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				c.closeErr = err
+			}
+			_ = c.cmd.Wait()
+		}
+		if onClose != nil {
+			onClose(c)
+		}
 	})
 	return c.closeErr
 }
@@ -1641,6 +1892,11 @@ func (c *acpConn) acquire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.active++
+	c.idleGen++
+	if c.idleTimer != nil {
+		c.idleTimer.Stop()
+		c.idleTimer = nil
+	}
 }
 
 func (c *acpConn) trackOwner(owner string) {
@@ -1694,9 +1950,20 @@ func (c *acpConn) missSnapshot(owner string, reqMsgs int) keyMismatchDetail {
 func (c *acpConn) release() {
 	c.mu.Lock()
 	c.active--
-	idle := c.retired && c.active == 0
+	closeNow := c.retired && c.active == 0
+	if !closeNow && c.active == 0 && !c.retired && c.onIdle != nil && c.idleTimeout > 0 {
+		c.idleGen++
+		gen := c.idleGen
+		if c.idleTimer != nil {
+			c.idleTimer.Stop()
+		}
+		onIdle := c.onIdle
+		c.idleTimer = time.AfterFunc(c.idleTimeout, func() {
+			onIdle(c, gen)
+		})
+	}
 	c.mu.Unlock()
-	if idle {
+	if closeNow {
 		_ = c.close()
 	}
 }
@@ -1705,6 +1972,10 @@ func (c *acpConn) release() {
 func (c *acpConn) retire() {
 	c.mu.Lock()
 	c.retired = true
+	if c.idleTimer != nil {
+		c.idleTimer.Stop()
+		c.idleTimer = nil
+	}
 	idle := c.active == 0
 	c.mu.Unlock()
 	if idle {
@@ -1720,6 +1991,10 @@ func (c *acpConn) unsubscribe(sid acp.SessionId) {
 
 // resolveBackground selects the first offered model from candidates (excluding main) once per connection.
 func (c *acpConn) resolveBackground(offered []string, main string, candidates []string) (string, bool) {
+	return c.resolveBackgroundWithWarn(offered, main, candidates, nil)
+}
+
+func (c *acpConn) resolveBackgroundWithWarn(offered []string, main string, candidates []string, shouldWarn func() bool) (string, bool) {
 	if len(offered) == 0 || len(candidates) == 0 {
 		return "", false
 	}
@@ -1736,7 +2011,9 @@ func (c *acpConn) resolveBackground(offered []string, main string, candidates []
 		}
 	}
 	c.bgMissing = true
-	acpLogger.Warn("the account's Antigravity plan does not offer a background model; background requests use the main model", "candidates", strings.Join(candidates, ","), "offered", strings.Join(offered, ","), "model", main)
+	if shouldWarn == nil || shouldWarn() {
+		acpLogger.Warn("the account's Antigravity plan does not offer a background model; background requests use the main model", "candidates", strings.Join(candidates, ","), "offered", strings.Join(offered, ","), "model", main)
+	}
 	return "", true
 }
 
@@ -1749,11 +2026,25 @@ func (c *acpConn) resolvedBackground() (resolved bool, model string, missing boo
 	return c.bgResolved, c.bgModel, c.bgMissing
 }
 
-func (c *acpConn) warnMissingSafeguardModel(model string, offered []string, fallback string) {
-	c.mu.Lock()
-	already := c.safeguardWarned
-	c.safeguardWarned = true
-	c.mu.Unlock()
+func (a *AntigravityACP) shouldWarnBackgroundMissing() bool {
+	stamp := a.signedInStamp()
+	a.warnMu.Lock()
+	defer a.warnMu.Unlock()
+	if a.bgWarned && a.bgWarnedSignIn.Equal(stamp) {
+		return false
+	}
+	a.bgWarned = true
+	a.bgWarnedSignIn = stamp
+	return true
+}
+
+func (a *AntigravityACP) warnMissingSafeguardModel(model string, offered []string, fallback string) {
+	stamp := a.signedInStamp()
+	a.warnMu.Lock()
+	already := a.safeguardWarned && a.safeguardWarnSignIn.Equal(stamp)
+	a.safeguardWarned = true
+	a.safeguardWarnSignIn = stamp
+	a.warnMu.Unlock()
 	if !already {
 		acpLogger.Warn("the account's Antigravity plan does not offer NEOSWITCH_SAFEGUARD_MODEL; falling back", "safeguard_model", model, "fallback", fallback, "offered", strings.Join(offered, ","))
 	}
