@@ -34,6 +34,10 @@ func TestMain(m *testing.M) {
 			runFakePrintCommand(mode)
 			os.Exit(0)
 		}
+		if len(os.Args) > 1 && (os.Args[1] == "login" || os.Args[1] == "--version") {
+			runFakeAccountCommand(mode)
+			os.Exit(0)
+		}
 		if slices.Contains(os.Args, "--login") {
 			runFakeTerminalSignIn(mode)
 		}
@@ -259,11 +263,15 @@ func runFakeACP(mode string) {
 			if mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
 				agentCaps["sessionCapabilities"] = map[string]any{"fork": map[string]any{}}
 			}
-			reply(map[string]any{
+			initResp := map[string]any{
 				"protocolVersion":   1,
 				"agentCapabilities": agentCaps,
 				"authMethods":       methods,
-			})
+			}
+			if ver := os.Getenv("FAKE_ACP_VERSION"); ver != "" {
+				initResp["agentInfo"] = map[string]any{"name": "agy", "version": ver}
+			}
+			reply(initResp)
 		case "authenticate":
 			if params.MethodID != "oauth-personal" {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -1, "message": "unexpected auth method " + params.MethodID}})

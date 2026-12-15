@@ -377,7 +377,7 @@ func status(args []string) error {
 	return printStatus(os.Stdout, project, *verbose)
 }
 
-// printStatus answers whether this session uses NeoSwitch, whether Google (Antigravity) is signed in, quota usage when signed in and the target model is offered, and the one command to run next. Addresses, the backend choice, all quota groups, credits and the daemon state follow when verbose.
+// printStatus answers whether this session uses NeoSwitch, whether Google (Antigravity) is signed in (and with which account when agy reports it), quota usage when signed in and the target model is offered, and the one command to run next. Addresses, the backend choice, all quota groups, credits and the daemon state follow when verbose.
 func printStatus(w io.Writer, project string, verbose bool) error {
 	dir, err := daemon.Dir()
 	if err != nil {
@@ -429,11 +429,11 @@ func printStatus(w io.Writer, project string, verbose bool) error {
 		fmt.Fprintln(w, "Not signed in to Google (Antigravity). Run /neoswitch:login to sign in.")
 	case !session && agyStatus.checked && len(agyStatus.models) > 0 && !slices.Contains(agyStatus.models, model):
 		fmt.Fprintln(w, "This session uses Claude.")
-		fmt.Fprintln(w, "Signed in to Google (Antigravity), not active in this session.")
+		fmt.Fprintln(w, signedInInactiveLine(agyStatus.account))
 		fmt.Fprintln(w, provider.ModelNotOfferedMessage(model, agyStatus.models))
 	case !session && agyStatus.checked:
 		fmt.Fprintln(w, "This session uses Claude.")
-		fmt.Fprintln(w, "Signed in to Google (Antigravity), not active in this session.")
+		fmt.Fprintln(w, signedInInactiveLine(agyStatus.account))
 		if agyStatus.usage != nil {
 			if writeUsageReport(w, agyStatus.usage, usageModel, verbose, time.Now()) {
 				fmt.Fprintln(w)
@@ -451,7 +451,7 @@ func printStatus(w io.Writer, project string, verbose bool) error {
 		fmt.Fprintln(w, "This session is switched to NeoSwitch, but you are not signed in to Google (Antigravity).")
 		fmt.Fprintln(w, "Run /neoswitch:login to sign in, or /neoswitch:off to continue on Claude in this session.")
 	default:
-		fmt.Fprintf(w, "This session uses %s through %s, and NeoSwitch is running.\n", modelName(model), plainLabel(label))
+		fmt.Fprintf(w, "This session uses %s through %s, and NeoSwitch is running.\n", modelName(model), activeStatusLabel(label, activeAgy, agyStatus.account))
 		if activeAgy && agyStatus.checked && agyStatus.signInErr != nil {
 			fmt.Fprintf(w, "Could not check Google (Antigravity) sign-in or usage (%s).\n", agyStatus.signInErr)
 		} else if agyStatus.usage != nil {
@@ -498,6 +498,11 @@ func printStatus(w io.Writer, project string, verbose bool) error {
 			fmt.Fprintf(w, "sign-in:  unknown (%v)\n", agyStatus.signInErr)
 		case agyStatus.signedIn:
 			fmt.Fprintln(w, "sign-in:  signed in")
+			if agyStatus.account != nil && agyStatus.account.Account != "" {
+				fmt.Fprintf(w, "account:  %s\n", verboseAccount(agyStatus.account))
+			} else if agyStatus.accountErr != nil {
+				fmt.Fprintf(w, "account:  unavailable (%v)\n", agyStatus.accountErr)
+			}
 		default:
 			fmt.Fprintln(w, "sign-in:  not signed in")
 		}
@@ -517,6 +522,27 @@ func printStatus(w io.Writer, project string, verbose bool) error {
 	}
 	fmt.Fprintf(w, "version:  %s\n", version)
 	return nil
+}
+
+func signedInInactiveLine(account *provider.AccountInfo) string {
+	if account != nil && account.Account != "" {
+		return fmt.Sprintf("Signed in to Google (Antigravity) as %s, not active in this session.", account.Account)
+	}
+	return "Signed in to Google (Antigravity), not active in this session."
+}
+
+func activeStatusLabel(label string, activeAgy bool, account *provider.AccountInfo) string {
+	if activeAgy && account != nil && account.Account != "" {
+		return account.Account + " (Antigravity sign-in)"
+	}
+	return plainLabel(label)
+}
+
+func verboseAccount(account *provider.AccountInfo) string {
+	if account.AuthMethod != "" {
+		return fmt.Sprintf("%s (%s)", account.Account, account.AuthMethod)
+	}
+	return account.Account
 }
 
 func versionOrUnknown(v string) string {

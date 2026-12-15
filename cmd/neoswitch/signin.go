@@ -73,7 +73,9 @@ func antigravityLogin(args []string) error {
 	if err != nil {
 		return err
 	}
-	finish := func() error { return signedIn(dir, turnOn, project, currentSession()) }
+	finish := func(backend *provider.AntigravityACP) error {
+		return signedIn(dir, turnOn, project, currentSession(), backend, true)
+	}
 	if arg == "cancel" {
 		return cancelSignIn(dir)
 	}
@@ -88,7 +90,7 @@ func antigravityLogin(args []string) error {
 		if err := submitSignInCode(dir, code); err != nil {
 			return err
 		}
-		return finish()
+		return finish(nil)
 	}
 
 	if _, err := provider.FindAntigravityCLI(); errors.Is(err, provider.ErrAntigravityCLIMissing) {
@@ -134,13 +136,17 @@ func antigravityLogin(args []string) error {
 		printSignInLink(os.Stdout, link, replaced, withBrowser, false, false)
 		return nil
 	}
-	return finish()
+	return finish(backend)
 }
 
 // signInAgain serves a /neoswitch:login run while agy is signed in: the project is turned on with the current sign-in, and a sign-in by code starts beside it, so the user can switch to another Google account. The current sign-in stays until the new one finishes, and cancel keeps it. agy's browser sign-in would only return the current sign-in, so it is not started.
 func signInAgain(dir string, backend *provider.AntigravityACP, models []string, turnOn bool, project string, replaced bool) error {
 	session := currentSession()
-	if err := useAntigravity(dir, "ok: signed in to Google through Antigravity (agy) already", models, turnOn, project, session); err != nil {
+	status := "ok: signed in to Google through Antigravity (agy) already"
+	if acct := lookupAntigravityAccount(backend); acct != "" {
+		status = fmt.Sprintf("ok: signed in to Google through Antigravity (agy) as %s already", acct)
+	}
+	if err := useAntigravity(dir, status, models, turnOn, project, session); err != nil {
 		return err
 	}
 	fmt.Println()
@@ -150,7 +156,7 @@ func signInAgain(dir string, backend *provider.AntigravityACP, models []string, 
 		if err != nil || kept {
 			return err
 		}
-		return signedIn(dir, false, "", session)
+		return signedIn(dir, false, "", session, backend, true)
 	case !codeSignInSupported:
 		fmt.Println("To sign in with another Google account, run `neoswitch antigravity login` in a terminal.")
 		return nil
@@ -177,13 +183,38 @@ func cancelSignIn(dir string) error {
 	return nil
 }
 
-// signedIn finishes a sign-in that just completed.
-func signedIn(dir string, turnOn bool, project string, session claudeSession) error {
+// signedIn finishes a sign-in that just completed. showAccount is false when called from
+// runSignInHelper, whose stdout goes to sign-in.log, so the user's account email is never
+// persisted to log files.
+func signedIn(dir string, turnOn bool, project string, session claudeSession, backend *provider.AntigravityACP, showAccount bool) error {
 	// The daemon replaces agy processes older than this, which may still hold the account signed in before.
 	if err := writePrivateFile(signedInPath(dir), time.Now().UTC().Format(time.RFC3339)+"\n"); err != nil {
 		return err
 	}
-	return useAntigravity(dir, "ok: signed in to Google through Antigravity (agy)", nil, turnOn, project, session)
+	status := "ok: signed in to Google through Antigravity (agy)"
+	if showAccount {
+		if acct := lookupAntigravityAccount(backend); acct != "" {
+			status = fmt.Sprintf("ok: signed in to Google through Antigravity (agy) as %s", acct)
+		}
+	}
+	return useAntigravity(dir, status, nil, turnOn, project, session)
+}
+
+func lookupAntigravityAccount(backend *provider.AntigravityACP) string {
+	if backend == nil {
+		var err error
+		backend, err = provider.NewAntigravityACPFromEnv(context.Background())
+		if err != nil {
+			return ""
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), statusAccountTimeout)
+	defer cancel()
+	info, err := backend.Account(ctx)
+	if err != nil || info == nil {
+		return ""
+	}
+	return info.Account
 }
 
 func signedInPath(dir string) string { return filepath.Join(dir, "signed-in") }
@@ -746,7 +777,7 @@ func runSignInHelper(args []string) error {
 		if session.inside && !processAlive(session.pid) {
 			turnOn = false
 		}
-		return signedIn(dir, turnOn, *project, session)
+		return signedIn(dir, turnOn, *project, session, nil, false)
 	case signedInByCode:
 		fmt.Fprintln(os.Stderr, "NeoSwitch sign-in: signed in with the code")
 	case signInReplaced:

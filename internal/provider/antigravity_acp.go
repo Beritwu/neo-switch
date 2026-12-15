@@ -71,6 +71,9 @@ type AntigravityACP struct {
 	// promptOverhead is how many input tokens agy adds around every prompt (its own agent instructions, under 1k for the slim neoswitch agent), learned from the usage of small fresh answers. ACP reports usage only after an answer, so estimates made before one need it.
 	promptOverhead atomic.Int64
 
+	// agentVer caches the agy version reported by ACP initialize (or `agy --version`) so read-only helpers like Account can skip subcommands older agy releases do not support.
+	agentVer atomic.Pointer[string]
+
 	// PendingSignIn returns the link of a sign-in by code that is waiting for its code, or "".
 	PendingSignIn func() string
 	// SignedInAt returns when the last sign-in finished, or the zero time. A sign-in can switch to another Google account, and an agy started before it may keep the account it started with, so a connection older than the sign-in is retired.
@@ -139,6 +142,22 @@ func NewAntigravityACPFromEnv(ctx context.Context) (*AntigravityACP, error) {
 
 func (a *AntigravityACP) Model() string { return a.model }
 
+// AgentVersion returns the agy CLI version learned from ACP initialize or `agy --version`, or "" when unknown.
+func (a *AntigravityACP) AgentVersion() string {
+	if p := a.agentVer.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (a *AntigravityACP) setAgentVersion(v string) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return
+	}
+	a.agentVer.Store(&v)
+}
+
 // Login performs ACP's protocol-driven OAuth flow. The agy ACP server owns the browser callback and keyring state, so this method never reads a token or waits for an authorization code on stdin. It uses a dedicated agy process that exits when the login finishes.
 func (a *AntigravityACP) Login(ctx context.Context) error {
 	c, err := startProbeACP(a.path, a.agent, a.cwd)
@@ -183,8 +202,12 @@ func (a *AntigravityACP) probeSession(ctx context.Context) (acp.NewSessionRespon
 		return acp.NewSessionResponse{}, err
 	}
 	defer c.close()
-	if _, err := c.initialize(ctx, acp.ClientCapabilities{}); err != nil {
+	init, err := c.initialize(ctx, acp.ClientCapabilities{})
+	if err != nil {
 		return acp.NewSessionResponse{}, fmt.Errorf("initialize Antigravity ACP: %w", err)
+	}
+	if init.AgentInfo != nil {
+		a.setAgentVersion(init.AgentInfo.Version)
 	}
 	session, err := c.conn.NewSession(ctx, acp.NewSessionRequest{Cwd: a.cwd, McpServers: []acp.McpServer{}})
 	if err != nil {

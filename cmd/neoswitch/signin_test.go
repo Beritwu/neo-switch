@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,29 @@ const fakeCode = "4/0Afake-code_1"
 
 func runFakeAgy() {
 	signedIn := os.Getenv("FAKE_SIGNED_IN")
+	if len(os.Args) > 1 && os.Args[1] == "--version" {
+		ver := os.Getenv("FAKE_AGY_VERSION")
+		if ver == "" {
+			ver = "1.5.31"
+		}
+		fmt.Println(ver)
+		os.Exit(0)
+	}
+	if len(os.Args) > 2 && os.Args[1] == "login" && os.Args[2] == "--status" {
+		if marker := os.Getenv("FAKE_ACCOUNT_CALLED"); marker != "" {
+			_ = os.WriteFile(marker, []byte("called\n"), 0o600)
+		}
+		switch raw := os.Getenv("FAKE_ACCOUNT"); raw {
+		case "":
+			os.Exit(2)
+		case "error":
+			fmt.Fprintln(os.Stderr, "secret-stderr-account@example.com /Users/private")
+			os.Exit(1)
+		default:
+			fmt.Println(raw)
+			os.Exit(0)
+		}
+	}
 	if len(os.Args) > 2 && os.Args[1] == "-p" {
 		if marker := os.Getenv("FAKE_USAGE_CALLED"); marker != "" {
 			_ = os.WriteFile(marker, []byte(os.Args[2]+"\n"), 0o600)
@@ -85,8 +109,13 @@ func runFakeAgy() {
 		}
 		switch msg.Method {
 		case "initialize":
+			ver := os.Getenv("FAKE_AGY_VERSION")
+			if ver == "" {
+				ver = "1.5.31"
+			}
 			reply(msg.ID, map[string]any{
 				"protocolVersion": 1,
+				"agentInfo":       map[string]any{"name": "agy", "version": ver},
 				"authMethods": []any{
 					map[string]any{"id": "oauth-personal", "name": "Log in with Google"},
 					map[string]any{"id": "terminal-login", "name": "Log in from the terminal", "type": "terminal", "args": []string{"--login"}},
@@ -601,4 +630,86 @@ func TestStartHintStateFollowsOnAndOff(t *testing.T) {
 	if data, _ := os.ReadFile(declinedPath(dir)); strings.Contains(string(data), project) {
 		t.Fatalf("on did not clear the project: %q", data)
 	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		_ = r.Close()
+		done <- string(data)
+	}()
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	return <-done, runErr
+}
+
+func TestLoginShowsAccountAndKeepsSignInLogEmailFree(t *testing.T) {
+	t.Run("already signed in and code sign-in show account on stdout", func(t *testing.T) {
+		fakeSignInEnv(t)
+		project := t.TempDir()
+		if err := os.WriteFile(os.Getenv("FAKE_SIGNED_IN"), []byte("before\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FAKE_MODELS", provider.DefaultModel)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as old@example.com (Google OAuth).")
+
+		out, err := captureStdout(t, func() error { return antigravityLogin([]string{"--on", project}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "ok: signed in to Google through Antigravity (agy) as old@example.com already") {
+			t.Fatalf("signInAgain output lacks account:\n%s", out)
+		}
+
+		t.Setenv("FAKE_ACCOUNT", "Signed in as new@example.com (Google OAuth).")
+		out, err = captureStdout(t, func() error { return antigravityLogin([]string{"--on", project, fakeCode}) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "ok: signed in to Google through Antigravity (agy) as new@example.com") {
+			t.Fatalf("code sign-in output lacks account:\n%s", out)
+		}
+	})
+
+	t.Run("browser sign-in helper never writes account email to sign-in.log", func(t *testing.T) {
+		dir := fakeSignInEnv(t)
+		withBrowser(t, "after", 300*time.Millisecond)
+		marker := filepath.Join(t.TempDir(), "account-called")
+		t.Setenv("FAKE_ACCOUNT_CALLED", marker)
+		t.Setenv("FAKE_MODELS", provider.DefaultModel)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as private-browser@example.com (Google OAuth).")
+		project := t.TempDir()
+		if err := antigravityLogin([]string{"--on", project}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if !lastSignIn(dir).IsZero() && settingsExist(t, project) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if lastSignIn(dir).IsZero() || !settingsExist(t, project) {
+			t.Fatal("browser sign-in did not complete in time")
+		}
+		logData, err := os.ReadFile(filepath.Join(dir, "sign-in.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(logData), "private-browser@example.com") {
+			t.Fatalf("sign-in.log must not contain user email:\n%s", logData)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("browser sign-in helper must not invoke agy login --status")
+		}
+	})
 }

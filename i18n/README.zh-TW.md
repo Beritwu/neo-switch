@@ -52,7 +52,7 @@ NeoSwitch 讓你把單一 Claude Code 工作階段切換到 Google 的 Gemini 4 
 | `/neoswitch:login [code \| cancel]` | 透過官方 `agy` 登入、切換 Google 帳號或完成 SSH 授權碼登入，並開啟目前工作階段 |
 | `/neoswitch:on` | 讓目前工作階段從下一則訊息起切換到 Gemini 4 Neon |
 | `/neoswitch:off` | 讓目前工作階段從下一則訊息起切回 Claude |
-| `/neoswitch:status [-v]` | 顯示目前模型、Google 登入狀態與 5 小時/每週配額進度條（`-v` 顯示全部配額群組、credits、後端與 daemon 詳情） |
+| `/neoswitch:status [-v]` | 顯示目前模型、目前登入的 Google 帳號與 5 小時/每週配額進度條（`-v` 顯示帳號驗證方式、全部配額群組、credits、後端與 daemon 詳情） |
 
 ## 與其他方案的差異
 
@@ -135,7 +135,7 @@ Google 登入資訊由 `agy` 保存，不歸 NeoSwitch 管，移除後仍然保�
 
 在 Git 專案裡，NeoSwitch 還會把 `.claude/settings.local.json` 加進本機儲存庫自己的排除清單（`.git/info/exclude`），讓這個 token 不會被提交；你的 `.gitignore` 不會被改動。
 
-NeoSwitch 只在這台電腦上執行，也只接受來自這台電腦的連線。它不記錄提示詞、回覆、key 或登入資訊，也不經過我們的任何伺服器。Google 登入資訊留在 `agy` 裡，NeoSwitch 從不讀取。
+NeoSwitch 只在這台電腦上執行，也只接受來自這台電腦的連線。它不記錄提示詞、回覆、key 或登入資訊，也不經過我們的任何伺服器。OAuth token 留在 `agy` 裡，NeoSwitch 從不讀取。
 
 ## 更多
 

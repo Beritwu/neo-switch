@@ -52,7 +52,7 @@ It shows Google's terms warning, installs Google's official [Antigravity CLI (`a
 | `/neoswitch:login [code \| cancel]` | Sign in via official `agy`, switch Google accounts, or finish an SSH code sign-in, then switch this session on |
 | `/neoswitch:on` | Switch this session to Gemini 4 Neon from its next message |
 | `/neoswitch:off` | Switch this session back to Claude from its next message |
-| `/neoswitch:status [-v]` | Show active model, Google sign-in, and 5-hour/weekly quota bars (`-v` adds all quota groups, credits, backend, and daemon details) |
+| `/neoswitch:status [-v]` | Show active model, signed-in Google account, and 5-hour/weekly quota bars (`-v` adds account auth method, all quota groups, credits, backend, and daemon details) |
 
 ## How NeoSwitch compares
 
@@ -135,7 +135,7 @@ While a session in a project uses Gemini 4 Neon, NeoSwitch adds four entries to 
 
 In a Git project, NeoSwitch also adds `.claude/settings.local.json` to the clone's own exclude list (`.git/info/exclude`), so the token stays out of commits; your `.gitignore` is not touched.
 
-NeoSwitch runs only on this computer and accepts connections only from it. It logs no prompts, replies, keys or sign-in details, and no server of ours is involved. The Google sign-in stays inside `agy`; NeoSwitch never reads it.
+NeoSwitch runs only on this computer and accepts connections only from it. It logs no prompts, replies, keys or sign-in details, and no server of ours is involved. OAuth tokens stay inside `agy`; NeoSwitch never reads them.
 
 ## More
 

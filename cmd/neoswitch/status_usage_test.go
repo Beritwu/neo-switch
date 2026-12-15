@@ -331,4 +331,212 @@ func TestStatusAntigravitySignInAndUsage(t *testing.T) {
 			t.Fatalf("verbose output should report usage failure:\n%s", out.String())
 		}
 	})
+
+	t.Run("on Claude, signed in prints account in status and verbose", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		installAgy(t)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as alice@example.com (Google OAuth).")
+		t.Setenv("FAKE_USAGE", sampleUsageJSON)
+
+		project := t.TempDir()
+		var out bytes.Buffer
+		if err := printStatus(&out, project, false); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		for _, want := range []string{
+			"This session uses Claude.",
+			"Signed in to Google (Antigravity) as alice@example.com, not active in this session.",
+			"Gemini Models — 5-hour limit",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("output lacks %q:\n%s", want, text)
+			}
+		}
+
+		out.Reset()
+		if err := printStatus(&out, project, true); err != nil {
+			t.Fatal(err)
+		}
+		verbose := out.String()
+		for _, want := range []string{
+			"sign-in:  signed in",
+			"account:  alice@example.com (Google OAuth)",
+		} {
+			if !strings.Contains(verbose, want) {
+				t.Fatalf("verbose output lacks %q:\n%s", want, verbose)
+			}
+		}
+	})
+
+	t.Run("on Claude, signed in without target model still prints account and skips usage", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		installAgy(t)
+		t.Setenv("FAKE_MODELS", "gemini-3.8-flash")
+		t.Setenv("FAKE_ACCOUNT", "Signed in as free-tier@example.com (Google OAuth).")
+		marker := filepath.Join(t.TempDir(), "usage-called")
+		t.Setenv("FAKE_USAGE_CALLED", marker)
+		t.Setenv("FAKE_USAGE", sampleUsageJSON)
+
+		var out bytes.Buffer
+		if err := printStatus(&out, t.TempDir(), false); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		for _, want := range []string{
+			"Signed in to Google (Antigravity) as free-tier@example.com, not active in this session.",
+			"does not offer",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("output lacks %q:\n%s", want, text)
+			}
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("status without offered target model must not run agy -p /usage")
+		}
+	})
+
+	t.Run("active on Gemini prints account inline and verbose details", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		installAgy(t)
+		inSession(t)
+		project := t.TempDir()
+		mustOn(t, project)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as alice@example.com (Google OAuth).")
+		t.Setenv("FAKE_USAGE", sampleUsageJSON)
+
+		var out bytes.Buffer
+		if err := printStatus(&out, project, false); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		for _, want := range []string{
+			"This session uses Gemini 4 Neon through alice@example.com (Antigravity sign-in), and NeoSwitch is running.",
+			"Gemini Models — 5-hour limit",
+			"/neoswitch:off",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("output lacks %q:\n%s", want, text)
+			}
+		}
+		if strings.Contains(text, "your Google account") {
+			t.Fatalf("active output should substitute account email:\n%s", text)
+		}
+
+		out.Reset()
+		if err := printStatus(&out, project, true); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "account:  alice@example.com (Google OAuth)") {
+			t.Fatalf("verbose output lacks account line:\n%s", out.String())
+		}
+	})
+
+	t.Run("signed out does not invoke agy login --status", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		t.Setenv("ANTIGRAVITY_CLI_PATH", os.Args[0])
+		t.Setenv(fakeAgyEnv, "1")
+		t.Setenv("FAKE_SIGNED_IN", filepath.Join(t.TempDir(), "missing"))
+		marker := filepath.Join(t.TempDir(), "account-called")
+		t.Setenv("FAKE_ACCOUNT_CALLED", marker)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as alice@example.com (Google OAuth).")
+
+		var out bytes.Buffer
+		if err := printStatus(&out, t.TempDir(), true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("signed-out status must not run agy login --status")
+		}
+		if strings.Contains(out.String(), "account:") {
+			t.Fatalf("signed-out verbose output should omit account line:\n%s", out.String())
+		}
+	})
+
+	t.Run("older agy skips login --status and degrades cleanly", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		installAgy(t)
+		t.Setenv("FAKE_AGY_VERSION", "1.5.27")
+		marker := filepath.Join(t.TempDir(), "account-called")
+		t.Setenv("FAKE_ACCOUNT_CALLED", marker)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as alice@example.com (Google OAuth).")
+
+		project := t.TempDir()
+		var out bytes.Buffer
+		if err := printStatus(&out, project, false); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "Signed in to Google (Antigravity), not active in this session.") {
+			t.Fatalf("unexpected fallback output:\n%s", out.String())
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("older agy (< 1.5.28) must not run agy login --status")
+		}
+
+		out.Reset()
+		if err := printStatus(&out, project, true); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "account:  unavailable (agy login --status requires agy 1.5.28 or later)") {
+			t.Fatalf("verbose output should explain older agy:\n%s", out.String())
+		}
+	})
+
+	t.Run("account lookup error degrades cleanly without leaking stderr", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		installAgy(t)
+		t.Setenv("FAKE_ACCOUNT", "error")
+
+		project := t.TempDir()
+		var out bytes.Buffer
+		if err := printStatus(&out, project, false); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "unavailable") || strings.Contains(out.String(), "secret-stderr") {
+			t.Fatalf("non-verbose output leaked error:\n%s", out.String())
+		}
+
+		out.Reset()
+		if err := printStatus(&out, project, true); err != nil {
+			t.Fatal(err)
+		}
+		verbose := out.String()
+		if !strings.Contains(verbose, "account:  unavailable") {
+			t.Fatalf("verbose output should report account failure:\n%s", verbose)
+		}
+		if strings.Contains(verbose, "secret-stderr") || strings.Contains(verbose, "/Users/private") {
+			t.Fatalf("verbose output leaked stderr:\n%s", verbose)
+		}
+	})
+
+	t.Run("active session on earlier non-Antigravity daemon omits Antigravity email from banner", func(t *testing.T) {
+		isolateBackendEnv(t, false)
+		t.Setenv("ANTHROPIC_BASE_URL", "")
+		t.Setenv("GEMINI_API_KEY", "test-key")
+		inSession(t)
+		project := t.TempDir()
+		mustOn(t, project)
+		// Now switch configured backend to Antigravity while the running daemon still serves Gemini Developer API.
+		installAgy(t)
+		t.Setenv("NEOSWITCH_BACKEND", backendAntigravity)
+		t.Setenv("FAKE_ACCOUNT", "Signed in as alice@example.com (Google OAuth).")
+
+		var out bytes.Buffer
+		if err := printStatus(&out, project, false); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		if strings.Contains(text, "alice@example.com") {
+			t.Fatalf("session running on earlier non-Antigravity daemon should not display Antigravity email in banner:\n%s", text)
+		}
+		if !strings.Contains(text, "still share the earlier setup") {
+			t.Fatalf("expected earlier-setup notice:\n%s", text)
+		}
+	})
 }

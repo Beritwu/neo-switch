@@ -52,7 +52,7 @@ Der Befehl zeigt Googles Warnung zu den Nutzungsbedingungen, installiert Googles
 | `/neoswitch:login [code \| cancel]` | Über das offizielle `agy` anmelden, Google-Konto wechseln oder eine SSH-Code-Anmeldung abschließen und diese Sitzung einschalten |
 | `/neoswitch:on` | Diese Sitzung ab der nächsten Nachricht auf Gemini 4 Neon umschalten |
 | `/neoswitch:off` | Diese Sitzung ab der nächsten Nachricht zurück auf Claude schalten |
-| `/neoswitch:status [-v]` | Aktives Modell, Google-Anmeldung und 5-Stunden-/Wochen-Kontingentbalken anzeigen (`-v` ergänzt alle Kontingentgruppen, Credits, Backend und Daemon-Details) |
+| `/neoswitch:status [-v]` | Aktives Modell, angemeldetes Google-Konto und 5-Stunden-/Wochen-Kontingentbalken anzeigen (`-v` ergänzt Anmeldemethode, alle Kontingentgruppen, Credits, Backend und Daemon-Details) |
 
 ## Vergleich mit anderen Ansätzen
 
@@ -135,7 +135,7 @@ Solange eine Sitzung in einem Projekt Gemini 4 Neon nutzt, fügt NeoSwitch dem `
 
 In einem Git-Projekt trägt NeoSwitch `.claude/settings.local.json` außerdem in die klon-eigene Ausschlussliste (`.git/info/exclude`) ein, damit das Token nicht in Commits landet; Ihre `.gitignore` bleibt unverändert.
 
-NeoSwitch läuft nur auf diesem Computer und nimmt nur Verbindungen von ihm an. Es protokolliert keine Prompts, Antworten, Schlüssel oder Anmeldedaten, und kein Server von uns ist beteiligt. Die Google-Anmeldung bleibt in `agy`; NeoSwitch liest sie nie.
+NeoSwitch läuft nur auf diesem Computer und nimmt nur Verbindungen von ihm an. Es protokolliert keine Prompts, Antworten, Schlüssel oder Anmeldedaten, und kein Server von uns ist beteiligt. OAuth-Tokens bleiben in `agy`; NeoSwitch liest sie nie.
 
 ## Mehr
 
