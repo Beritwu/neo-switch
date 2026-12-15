@@ -52,7 +52,7 @@ Ele mostra o aviso sobre os termos do Google, instala a [CLI oficial do Antigrav
 | `/neoswitch:login [code \| cancel]` | Entrar pelo `agy` oficial, trocar de conta Google ou concluir um login por código SSH e ativar esta sessão |
 | `/neoswitch:on` | Alternar esta sessão para o Gemini 4 Neon a partir da próxima mensagem |
 | `/neoswitch:off` | Voltar esta sessão para o Claude a partir da próxima mensagem |
-| `/neoswitch:status [-v]` | Mostrar modelo ativo, login Google e barras de cota de 5 horas/semanais (`-v` inclui todos os grupos, créditos, backend e detalhes do daemon) |
+| `/neoswitch:status [-v]` | Mostrar modelo ativo, conta Google conectada e barras de cota de 5 horas/semanais (`-v` inclui método de autenticação, todos os grupos, créditos, backend e detalhes do daemon) |
 
 ## Como o NeoSwitch se compara
 
@@ -135,7 +135,7 @@ Enquanto uma sessão de um projeto usa o Gemini 4 Neon, o NeoSwitch adiciona qua
 
 Em um projeto Git, o NeoSwitch também adiciona `.claude/settings.local.json` à lista de exclusão do próprio clone (`.git/info/exclude`), para o token ficar fora dos commits; seu `.gitignore` não é alterado.
 
-O NeoSwitch roda só neste computador e só aceita conexões vindas dele. Ele não registra prompts, respostas, chaves nem dados de login, e nenhum servidor nosso participa. O login do Google fica dentro do `agy`; o NeoSwitch nunca o lê.
+O NeoSwitch roda só neste computador e só aceita conexões vindas dele. Ele não registra prompts, respostas, chaves nem dados de login, e nenhum servidor nosso participa. Os tokens OAuth ficam dentro do `agy`; o NeoSwitch nunca os lê.
 
 ## Mais
 

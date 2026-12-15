@@ -52,7 +52,7 @@ Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://a
 | `/neoswitch:login [code \| cancel]` | 공식 `agy`로 로그인, Google 계정 전환, 또는 SSH 코드 로그인 완료 후 이 세션 켜기 |
 | `/neoswitch:on` | 이 세션을 다음 메시지부터 Gemini 4 Neon으로 전환 |
 | `/neoswitch:off` | 이 세션을 다음 메시지부터 Claude로 복귀 |
-| `/neoswitch:status [-v]` | 활성 모델, Google 로그인 상태, 5시간·주간 할당량 막대 표시(`-v`는 전체 할당량 그룹, 크레딧, 백엔드, 데몬 상세 추가) |
+| `/neoswitch:status [-v]` | 활성 모델, 로그인된 Google 계정, 5시간·주간 할당량 막대 표시(`-v`는 인증 방식, 전체 할당량 그룹, 크레딧, 백엔드, 데몬 상세 추가) |
 
 ## 다른 도구와의 비교
 
@@ -135,7 +135,7 @@ Google 로그인 정보는 NeoSwitch가 아니라 `agy`가 보관하며 그대�
 
 Git 프로젝트에서는 NeoSwitch가 `.claude/settings.local.json`을 해당 클론 전용 제외 목록(`.git/info/exclude`)에도 추가해 토큰이 커밋에 들어가지 않게 합니다. `.gitignore`는 건드리지 않습니다.
 
-NeoSwitch는 이 컴퓨터에서만 실행되고 이 컴퓨터에서 오는 연결만 받습니다. 프롬프트, 답변, 키, 로그인 정보를 기록하지 않으며 저희 서버를 거치지 않습니다. Google 로그인 정보는 `agy` 안에 있으며 NeoSwitch는 읽지 않습니다.
+NeoSwitch는 이 컴퓨터에서만 실행되고 이 컴퓨터에서 오는 연결만 받습니다. 프롬프트, 답변, 키, 로그인 정보를 기록하지 않으며 저희 서버를 거치지 않습니다. OAuth 토큰은 `agy` 안에 있으며 NeoSwitch는 읽지 않습니다.
 
 ## 더 알아보기
 

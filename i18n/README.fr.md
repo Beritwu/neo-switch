@@ -52,7 +52,7 @@ La commande affiche l'avertissement sur les conditions de Google, installe la [C
 | `/neoswitch:login [code \| cancel]` | Se connecter via `agy` officiel, changer de compte Google ou terminer une connexion par code SSH, puis activer cette session |
 | `/neoswitch:on` | Basculer cette session vers Gemini 4 Neon dès son message suivant |
 | `/neoswitch:off` | Ramener cette session sur Claude dès son message suivant |
-| `/neoswitch:status [-v]` | Afficher le modèle actif, la connexion Google et les barres de quota sur 5 heures/hebdomadaires (`-v` ajoute tous les groupes, crédits, backend et détails du démon) |
+| `/neoswitch:status [-v]` | Afficher le modèle actif, le compte Google connecté et les barres de quota sur 5 heures/hebdomadaires (`-v` ajoute la méthode d'authentification, tous les groupes, crédits, backend et détails du démon) |
 
 ## Comparaison avec les autres approches
 
@@ -135,7 +135,7 @@ Tant qu'une session d'un projet utilise Gemini 4 Neon, NeoSwitch ajoute quatre e
 
 Dans un projet Git, NeoSwitch ajoute aussi `.claude/settings.local.json` à la liste d'exclusion propre au clone (`.git/info/exclude`), pour que le jeton reste hors des commits ; votre `.gitignore` n'est pas modifié.
 
-NeoSwitch ne tourne que sur cet ordinateur et n'accepte que les connexions qui en proviennent. Il n'enregistre ni prompts, ni réponses, ni clés, ni informations de connexion, et aucun serveur à nous n'intervient. La connexion Google reste dans `agy` ; NeoSwitch ne la lit jamais.
+NeoSwitch ne tourne que sur cet ordinateur et n'accepte que les connexions qui en proviennent. Il n'enregistre ni prompts, ni réponses, ni clés, ni informations de connexion, et aucun serveur à nous n'intervient. Les jetons OAuth restent dans `agy` ; NeoSwitch ne les lit jamais.
 
 ## Pour aller plus loin
 

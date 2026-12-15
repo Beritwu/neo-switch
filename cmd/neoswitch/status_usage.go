@@ -20,7 +20,9 @@ const (
 	statusSignInTimeout = 10 * time.Second
 	// statusUsageTimeout bounds `agy -p /usage --output-format json` (typically ~3s).
 	statusUsageTimeout = 10 * time.Second
-	usageBarWidth      = 20
+	// statusAccountTimeout bounds `agy login --status` (typically ~250ms).
+	statusAccountTimeout = 5 * time.Second
+	usageBarWidth        = 20
 )
 
 type antigravityStatus struct {
@@ -28,6 +30,8 @@ type antigravityStatus struct {
 	signedIn   bool
 	models     []string
 	signInErr  error
+	account    *provider.AccountInfo
+	accountErr error
 	usage      *provider.UsageReport
 	usageErr   error
 	hasCredits bool
@@ -36,9 +40,11 @@ type antigravityStatus struct {
 }
 
 // checkAntigravityStatus checks whether agy holds a usable Google sign-in via ACP,
-// and only once confirmed signed in (and offering targetModel when known) fetches
-// quota usage and optional credits. Running `agy -p /usage` while signed out blocks
-// for 60s waiting for OAuth, so SignedIn always runs first.
+// and once confirmed signed in fetches the signed-in account (`agy login --status`,
+// agy 1.5.28+) plus quota usage and optional credits when targetModel is offered.
+// Running `agy -p /usage` while signed out blocks for 60s waiting for OAuth, and
+// SignedIn also learns agy's version from ACP initialize so older agy releases skip
+// `agy login --status` cleanly.
 func checkAntigravityStatus(agy *provider.AntigravityACP, targetModel string, fetchCredits bool) antigravityStatus {
 	st := antigravityStatus{checked: true}
 	signCtx, cancelSign := context.WithTimeout(context.Background(), statusSignInTimeout)
@@ -50,30 +56,36 @@ func checkAntigravityStatus(agy *provider.AntigravityACP, targetModel string, fe
 	if err != nil || !signed {
 		return st
 	}
+	acctCtx, cancelAcct := context.WithTimeout(context.Background(), statusAccountTimeout)
+	defer cancelAcct()
 	if targetModel != "" && len(models) > 0 && !slices.Contains(models, targetModel) {
+		st.account, st.accountErr = agy.Account(acctCtx)
 		return st
 	}
 	usageCtx, cancelUsage := context.WithTimeout(context.Background(), statusUsageTimeout)
 	defer cancelUsage()
-	if !fetchCredits {
-		st.usage, st.usageErr = agy.Usage(usageCtx)
-		return st
-	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		st.usage, st.usageErr = agy.Usage(usageCtx)
+		st.account, st.accountErr = agy.Account(acctCtx)
 	}()
 	go func() {
 		defer wg.Done()
-		credits, cerr := agy.Credits(usageCtx)
-		st.creditsErr = cerr
-		if cerr == nil {
-			st.hasCredits = true
-			st.credits = credits
-		}
+		st.usage, st.usageErr = agy.Usage(usageCtx)
 	}()
+	if fetchCredits {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			credits, cerr := agy.Credits(usageCtx)
+			st.creditsErr = cerr
+			if cerr == nil {
+				st.hasCredits = true
+				st.credits = credits
+			}
+		}()
+	}
 	wg.Wait()
 	return st
 }
