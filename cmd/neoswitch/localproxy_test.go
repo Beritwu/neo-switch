@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -126,6 +127,11 @@ func TestHooksLeaveOtherLocalProxiesAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	shell, tools := pluginShell(t)
+	pathEnv := tools
+	if runtime.GOOS != "windows" {
+		pathEnv = os.Getenv("PATH")
+	}
 	for _, tc := range []struct {
 		name   string
 		base   string
@@ -140,8 +146,8 @@ func TestHooksLeaveOtherLocalProxiesAlone(t *testing.T) {
 		{"anthropic", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command("sh", "-c", `. "$1"; neoswitch_routed some-session`, "sh", filepath.Join("..", "..", "plugin", "session-common.sh"))
-			cmd.Env = append(os.Environ(), "NEOSWITCH_STATE_DIR="+stateDir, "CLAUDE_PROJECT_DIR="+t.TempDir(), "ANTHROPIC_BASE_URL="+tc.base, "ANTHROPIC_AUTH_TOKEN="+tc.token)
+			cmd := exec.Command(shell, "-c", `. "$1"; neoswitch_routed some-session`, "sh", filepath.Join("..", "..", "plugin", "session-common.sh"))
+			cmd.Env = shellEnv(pathEnv, "NEOSWITCH_STATE_DIR="+stateDir, "CLAUDE_PROJECT_DIR="+t.TempDir(), "ANTHROPIC_BASE_URL="+tc.base, "ANTHROPIC_AUTH_TOKEN="+tc.token)
 			err := cmd.Run()
 			var exit *exec.ExitError
 			if err != nil && !errors.As(err, &exit) {

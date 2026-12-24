@@ -1,13 +1,70 @@
 # Shared by the hook scripts; sourced, not run. It finds NeoSwitch's state folder the way the binary does, reads the session id from the hook input, and keeps the session registry: one file per session, named after its id and holding its process id, which the daemon reads to place requests of sessions it has not met. Nothing is written where NeoSwitch never ran.
+case "${OSTYPE:-}" in
+cygwin* | msys* | mingw*)
+	case "$(command -v find 2>/dev/null || true)" in
+	'' | *[Ww][Ii][Nn]dows*) PATH="/usr/bin:/mingw64/bin:${PATH:-}" ;;
+	esac
+	for tool in dirname sed tr cut mktemp rm mkdir mv basename head tail awk; do
+		command -v "$tool" >/dev/null 2>&1 || { PATH="/usr/bin:/mingw64/bin:${PATH:-}"; break; }
+	done
+	;;
+esac
+
 neoswitch_state_dir() {
 	if [ -n "${NEOSWITCH_STATE_DIR:-}" ]; then
 		printf '%s' "$NEOSWITCH_STATE_DIR"
 		return
 	fi
-	case $(uname -s) in
+	case $(uname -s 2>/dev/null || true) in
 	Darwin) printf '%s' "$HOME/Library/Application Support/neoswitch" ;;
+	MINGW* | MSYS* | CYGWIN*)
+		# Go's os.UserConfigDir is %AppData% on Windows; with a Git Bash that does not export APPDATA, fall back to the same folder under HOME.
+		if [ -n "${APPDATA:-}" ]; then
+			printf '%s/neoswitch' "${APPDATA%/}"
+		else
+			printf '%s' "$HOME/AppData/Roaming/neoswitch"
+		fi
+		;;
 	*) printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/neoswitch" ;;
 	esac
+}
+
+# neoswitch_hook_pid prints the process the daemon should track for hook argument $1. Claude Code passes its own process id as CLAUDE_PID, which is already a Windows pid; outside it, or on an older version, $1 is the shell's parent, whose pid an MSYS shell must translate to the Windows pid the daemon can open.
+neoswitch_hook_pid() {
+	if [ -n "${CLAUDE_PID:-}" ]; then
+		printf '%s' "$CLAUDE_PID"
+		return
+	fi
+	pid=$1
+	case $(uname -s 2>/dev/null || true) in
+	MINGW* | MSYS* | CYGWIN*)
+		case $pid in
+		'' | *[!0-9]*) ;;
+		*)
+			if [ -r "/proc/$pid/winpid" ]; then
+				winpid=$(tr -d ' \t\r\n' <"/proc/$pid/winpid" 2>/dev/null || true)
+				case $winpid in '' | *[!0-9]*) ;; *) pid=$winpid ;; esac
+			fi
+			;;
+		esac
+		;;
+	esac
+	printf '%s' "$pid"
+}
+
+# neoswitch_hash prints a short stable hash of stdin for hint markers.
+neoswitch_hash() {
+	if command -v cksum >/dev/null 2>&1; then
+		cksum | cut -d' ' -f1
+	elif command -v sha256sum >/dev/null 2>&1; then
+		sha256sum | cut -d' ' -f1 | cut -c1-16
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 | cut -d' ' -f1 | cut -c1-16
+	elif command -v b2sum >/dev/null 2>&1; then
+		b2sum | cut -d' ' -f1 | cut -c1-16
+	else
+		return 1
+	fi
 }
 
 # neoswitch_session_id prints the session_id field of the hook input in $1; Claude Code's ids hold only letters, digits and hyphens.
@@ -57,7 +114,9 @@ neoswitch_hint() {
 		return 0
 	fi
 	today=$(date +%Y-%m-%d)
-	marker="$state/hinted/$(printf '%s' "$project" | cksum | cut -d' ' -f1)"
+	project_hash=$(printf '%s' "$project" | neoswitch_hash 2>/dev/null) || return 0
+	[ -n "$project_hash" ] || return 0
+	marker="$state/hinted/$project_hash"
 	if [ "$(cat "$marker" 2>/dev/null)" = "$today" ]; then
 		return 0
 	fi
