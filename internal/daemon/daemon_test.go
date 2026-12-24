@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -28,7 +30,7 @@ func TestEnsureStateIsStableAndPrivate(t *testing.T) {
 		t.Fatalf("state changed: %+v %+v %v", first, second, err)
 	}
 	info, err := os.Stat(statePath(dir))
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || info.Mode().Perm() != 0o600 && runtime.GOOS != "windows" {
 		t.Fatalf("state file mode = %v %v", info.Mode(), err)
 	}
 }
@@ -452,6 +454,148 @@ func TestProcessAlive(t *testing.T) {
 	}
 }
 
+// After a tracked process exits, a new process that happens to get the same PID must not keep its session alive: the daemon compares process identities (creation times on Windows) at every check.
+func TestPIDReuseEndsTheFormerSession(t *testing.T) {
+	dir := t.TempDir()
+	released := &releases{}
+	sessions := newSessionSet(dir, released.add)
+	sessions.identity = func(int) (string, bool) { return "created-1", true }
+	sessions.add(attachRequest{PID: 100, Project: "/p", Session: "s1", OptIn: true})
+	sessions.prune(func(int) bool { return true }, false)
+	if !sessions.optedIn("s1") {
+		t.Fatal("identity still matches, yet the session was dropped")
+	}
+	// The same PID now belongs to a newer process, so the old session is no longer alive.
+	sessions.identity = func(int) (string, bool) { return "created-2", true }
+	sessions.prune(func(int) bool { return true }, false)
+	if sessions.optedIn("s1") {
+		t.Fatal("daemon kept the session after its PID was reused")
+	}
+	if got := released.get(); !slices.Equal(got, []string{"/p"}) {
+		t.Fatalf("released %v, want the reused PID's project released once", got)
+	}
+}
+
+// When the identity of a live process cannot be read, the session is kept: dropping a real window would remove the project's settings under it.
+func TestUnknownProcessIdentityKeepsTheSession(t *testing.T) {
+	sessions := newSessionSet(t.TempDir(), func(string) {})
+	sessions.identity = func(int) (string, bool) { return "created-1", true }
+	sessions.add(attachRequest{PID: 100, Project: "/p", Session: "s1", OptIn: true})
+	sessions.identity = func(int) (string, bool) { return "", false }
+	if sessions.prune(func(int) bool { return true }, false) {
+		t.Fatal("daemon dropped a live session whose identity could not be read")
+	}
+	if !sessions.optedIn("s1") {
+		t.Fatal("opt-in dropped")
+	}
+}
+
+// A new process that gets an exited session's PID must not inherit its opt-in or its project, even when it attaches before the next check.
+func TestNewProcessAtReusedPIDDoesNotInheritOptIn(t *testing.T) {
+	dir := t.TempDir()
+	released := &releases{}
+	sessions := newSessionSet(dir, released.add)
+	sessions.identity = func(int) (string, bool) { return "created-1", true }
+	sessions.add(attachRequest{PID: 100, Project: "/p", Session: "s1", OptIn: true})
+	sessions.identity = func(int) (string, bool) { return "created-2", true }
+	if sessions.optedIn("s1") {
+		t.Fatal("the new process inherited the old process's opt-in")
+	}
+	sessions.add(attachRequest{PID: 100, Project: "/p2", Session: "s2", OptIn: true})
+	if sessions.optedIn("s1") {
+		t.Fatal("the old session survived the new process attaching with its PID")
+	}
+	if !sessions.optedIn("s2") {
+		t.Fatal("the new session's opt-in was lost")
+	}
+	if got := released.get(); !slices.Equal(got, []string{"/p"}) {
+		t.Fatalf("released %v, want the dead process's project released once", got)
+	}
+}
+
+// A saved opt-in whose PID now belongs to another process is dropped at load instead of being routed to the new process.
+func TestLoadDropsSavedOptInAfterPIDReuse(t *testing.T) {
+	dir := t.TempDir()
+	first := newSessionSet(dir, func(string) {})
+	first.identity = func(int) (string, bool) { return "created-1", true }
+	first.add(attachRequest{PID: 100, Project: "/p", Session: "s1", OptIn: true})
+
+	second := newSessionSet(dir, func(string) {})
+	second.identity = func(int) (string, bool) { return "created-2", true }
+	second.load(func(int) bool { return true })
+	if second.optedIn("s1") {
+		t.Fatal("saved opt-in survived PID reuse across a daemon restart")
+	}
+}
+
+func TestProcessIdentityIsStableForOwnProcess(t *testing.T) {
+	first, ok := processIdentity(os.Getpid())
+	if runtime.GOOS == "windows" && !ok {
+		t.Fatal("process identity unavailable for own process on Windows")
+	}
+	second, _ := processIdentity(os.Getpid())
+	if first != second {
+		t.Fatalf("identity of own process changed: %q -> %q", first, second)
+	}
+	if _, ok := processIdentity(1 << 30); ok {
+		t.Fatal("nonexistent process reported an identity")
+	}
+}
+
+// TestHelperSleep is the child process used by TestDaemonTracksAndReclaimsRealProcess; it sleeps until the test kills it.
+func TestHelperSleep(t *testing.T) {
+	if os.Getenv("NEOSWITCH_TEST_HELPER_SLEEP") != "1" {
+		return
+	}
+	time.Sleep(60 * time.Second)
+}
+
+func startSleepingChild(t *testing.T) *exec.Cmd {
+	t.Helper()
+	child := exec.Command(os.Args[0], "-test.run=^TestHelperSleep$")
+	child.Env = append(os.Environ(), "NEOSWITCH_TEST_HELPER_SLEEP=1")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_, _ = child.Process.Wait()
+	})
+	return child
+}
+
+// A window that is still running stays attached across several real process checks, and once its process exits the daemon releases its project and stops. This exercises the platform's process liveness and identity code against real processes rather than an injected Alive function.
+func TestDaemonTracksAndReclaimsRealProcess(t *testing.T) {
+	s := testState(t)
+	child := startSleepingChild(t)
+	var released releases
+	stop, done := startDaemon(t, s, Options{StartupGrace: time.Minute, PollInterval: 20 * time.Millisecond, Release: released.add})
+	if _, err := AttachSession(s, Session{PID: child.Process.Pid, Project: "/p", ID: "live", OptIn: true}, func() error { t.Fatal("must reuse the running daemon"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Several poll intervals pass while the child keeps running: the live window must not be pruned or its project released.
+	time.Sleep(150 * time.Millisecond)
+	if info, ok := Status(s); !ok || info.Sessions != 1 {
+		t.Fatalf("live window dropped during checks: %+v %v", info, ok)
+	}
+	if got := released.get(); len(got) != 0 {
+		t.Fatalf("released while the window ran: %v", got)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = child.Process.Wait()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop after its only window exited")
+	}
+	stop()
+	if got := released.get(); !slices.Equal(got, []string{"/p"}) {
+		t.Fatalf("released %v", got)
+	}
+}
+
 func TestSaveBackendKeepsAddressAndToken(t *testing.T) {
 	dir := t.TempDir()
 	first, err := EnsureState(dir)
@@ -500,7 +644,7 @@ func TestEnableDoesNotWriteThroughPlantedSymlink(t *testing.T) {
 	if data, _ := os.ReadFile(victim); string(data) != "ssh-ed25519 AAAA user\n" {
 		t.Fatalf("victim file was overwritten: %q", data)
 	}
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 {
+	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 && runtime.GOOS != "windows" {
 		t.Fatalf("settings file: %v, %v", info, err)
 	}
 	entries, _ := os.ReadDir(filepath.Dir(path))

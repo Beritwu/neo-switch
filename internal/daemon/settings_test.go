@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -41,7 +42,7 @@ func TestDisableWithoutNeoSwitchEntriesKeepsFile(t *testing.T) {
 	}
 	data, err := os.ReadFile(path)
 	info, _ := os.Stat(path)
-	if err != nil || string(data) != original || !info.ModTime().Equal(old) || info.Mode().Perm() != 0o644 {
+	if err != nil || string(data) != original || !info.ModTime().Equal(old) || info.Mode().Perm() != 0o644 && runtime.GOOS != "windows" {
 		t.Fatalf("file rewritten: %q, %v, mode %v", data, err, info.Mode())
 	}
 }
