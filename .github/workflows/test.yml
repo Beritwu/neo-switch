@@ -101,7 +101,7 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath "tsconfig.json") -or -not (Test-Path -LiteralPath ".claude-plugin\types\tsconfig.json")) { throw "Plugin type files were not written" }
       - name: Type-check plugin mod
-        run: npx --yes --package typescript tsc --noEmit -p .
+        run: npx --yes --package typescript@7.1.2 tsc --noEmit -p .
 
   # Runs the real Claude Code CLI through NeoSwitch against a scripted Gemini server (see e2e/). No model or credentials are involved.
   e2e:
