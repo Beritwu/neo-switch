@@ -38,7 +38,7 @@ var (
 	signedInCheckTimeout = 30 * time.Second
 )
 
-// codeSignInSupported: the helper needs a detached process and a Unix socket, and NeoSwitch ships for macOS and Linux only.
+// codeSignInSupported: the helper needs a detached process and a Unix socket, which is untested on Windows, so sign-in there uses the local browser (docs/windows.md).
 const codeSignInSupported = runtime.GOOS != "windows"
 
 const signInHelperCommand = "sign-in-helper"
