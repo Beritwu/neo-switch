@@ -176,25 +176,15 @@ let gitBash: string | undefined
 let windowsPath = ''
 
 // windowsLookup reads only the Windows variables and executable search paths needed to find Git Bash.
-// hookEnv on Windows carries the variables Claude Code adds for hooks, not the process-wide PATH or ProgramFiles, so they are read from cmd.exe once.
+// hookEnv on Windows carries the variables Claude Code adds for hooks, not the process-wide PATH or ProgramFiles, so they are read from cmd.exe once. `set` prints a value as it is; echoing %PATH% would run whatever follows an & in it.
+// It and the bash probes run in the plugin's folder: Windows and `where` look in the working directory before PATH, and a project must not get its own cmd.exe, git.exe or bash.exe run by being open.
 async function windowsLookup($: EngineInterface, env: Record<string, string>): Promise<{ values: Record<string, string>; git: string[]; bash: string[] }> {
   const values: Record<string, string> = {}
   const git: string[] = []
   const bash: string[] = []
-  const script = [
-    'echo __NEO_PATH__=%PATH%',
-    'echo __NEO_GITBASH__=%CLAUDE_CODE_GIT_BASH_PATH%',
-    'echo __NEO_PROGRAMFILES__=%ProgramFiles%',
-    'echo __NEO_PROGRAMW6432__=%ProgramW6432%',
-    'echo __NEO_PROGRAMFILESX86__=%ProgramFiles(x86)%',
-    'echo __NEO_LOCALAPPDATA__=%LOCALAPPDATA%',
-    'echo __NEO_WHERE_GIT__',
-    'where git',
-    'echo __NEO_WHERE_BASH__',
-    'where bash',
-  ].join('& ')
+  const script = ['set PATH', 'set CLAUDE_CODE_GIT_BASH_PATH', 'set ProgramFiles', 'set ProgramW6432', 'set LOCALAPPDATA', 'echo __NEO_WHERE_GIT__', 'where git', 'echo __NEO_WHERE_BASH__', 'where bash'].join('& ')
   try {
-    const ran = await $.process.run(['cmd.exe', '/d', '/s', '/c', script], { cwd: env.CLAUDE_PROJECT_DIR ?? '.', env, timeoutMs: 5_000 })
+    const ran = await $.process.run(['cmd.exe', '/d', '/s', '/c', script], { cwd: env.CLAUDE_PLUGIN_ROOT, env, timeoutMs: 5_000 })
     let section = 'vars'
     for (const rawLine of ran.stdout.replace(/\r/g, '').split('\n')) {
       const line = rawLine.trim()
@@ -207,20 +197,16 @@ async function windowsLookup($: EngineInterface, env: Record<string, string>): P
         continue
       }
       if (section === 'vars') {
-        const found = /^__NEO_([A-Z0-9]+)__=(.*)$/.exec(line)
-        if (found === null) continue
-        const name = found[1]
-        const raw = found[2]
-        if (name === undefined || raw === undefined) continue
-        const value = raw.trim()
-        if (value !== '' && !(value.startsWith('%') && value.endsWith('%'))) values[name] = value
+        // `set NAME` prints every variable whose name starts with NAME, in the case it was defined with.
+        const at = line.indexOf('=')
+        if (at > 0) values[line.slice(0, at).toUpperCase()] = line.slice(at + 1).trim()
       } else if (/^[A-Za-z]:[\\/].+\.exe$/i.test(line)) {
         if (section === 'git') git.push(line)
         else bash.push(line)
       }
     }
   } catch {
-    // Leave the lookup empty; the standard locations are still probed below.
+    // Leave the lookup empty; an explicit CLAUDE_CODE_GIT_BASH_PATH is still probed below.
   }
   return { values, git, bash }
 }
@@ -232,7 +218,7 @@ async function findGitBash($: EngineInterface, env: Record<string, string>): Pro
   const values = looked.values
   windowsPath = values.PATH ?? ''
   const candidates: string[] = []
-  const explicit = ((env.CLAUDE_CODE_GIT_BASH_PATH ?? '').trim() || values.GITBASH || '').trim().replace(/^"|"$/g, '')
+  const explicit = ((env.CLAUDE_CODE_GIT_BASH_PATH ?? '').trim() || values.CLAUDE_CODE_GIT_BASH_PATH || '').trim().replace(/^"|"$/g, '')
   if (explicit !== '') candidates.push(explicit)
   const addInstall = (root: string | undefined) => {
     if (!root) return
@@ -241,7 +227,7 @@ async function findGitBash($: EngineInterface, env: Record<string, string>): Pro
   }
   addInstall(values.PROGRAMFILES)
   addInstall(values.PROGRAMW6432)
-  addInstall(values.PROGRAMFILESX86)
+  addInstall(values['PROGRAMFILES(X86)'])
   const local = (values.LOCALAPPDATA ?? '').replace(/[\\/]+$/, '')
   if (local !== '') {
     candidates.push(`${local}\\Programs\\Git\\bin\\bash.exe`, `${local}\\Programs\\Git\\usr\\bin\\bash.exe`)
@@ -265,7 +251,7 @@ async function findGitBash($: EngineInterface, env: Record<string, string>): Pro
     if (seen.has(key)) continue
     seen.add(key)
     try {
-      const probe = await $.process.run([candidate, '--version'], { cwd: env.CLAUDE_PROJECT_DIR ?? '.', env, timeoutMs: 5_000 })
+      const probe = await $.process.run([candidate, '--version'], { cwd: env.CLAUDE_PLUGIN_ROOT, env, timeoutMs: 5_000 })
       if (probe.exitCode === 0 && /bash/i.test(probe.stdout)) {
         gitBash = candidate
         return candidate

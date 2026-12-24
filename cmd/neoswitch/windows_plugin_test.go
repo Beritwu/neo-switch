@@ -259,6 +259,21 @@ func TestWindowsPluginRefusesBadChecksumAndKeepsEarlierRelease(t *testing.T) {
 	}
 }
 
+// A cached release that lost its executable bit is replaced by the verified download, not left to fail every later run.
+func TestPluginReplacesNonExecutableRelease(t *testing.T) {
+	r := newReleaseRunner(t, t.TempDir(), t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(r.releasePath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.releasePath(), []byte("truncated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := r.run("status")
+	if err != nil || !strings.Contains(stdout, "downloaded NeoSwitch ran: status") {
+		t.Fatalf("broken cached release was not replaced: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+}
+
 // Offline with no cached NeoSwitch names the failed asset, where it came from, and how to recover.
 func TestWindowsPluginOfflineWithoutCacheExplainsRecovery(t *testing.T) {
 	r := newReleaseRunner(t, t.TempDir(), t.TempDir())

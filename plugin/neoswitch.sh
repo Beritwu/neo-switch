@@ -182,6 +182,8 @@ if builds; then
 	plugin_dir=$(printf '%s' "$(basename "$root")" | tr -c 'A-Za-z0-9._-' '_')
 	# Build into a private folder and move the finished binary into place, so a second window starting at the same time never executes a half-written $bin.
 	build_tmp=$(mktemp -d "$cache/.build.XXXXXX")
+	trap 'rm -rf "$build_tmp"' EXIT
+	trap 'exit 1' INT TERM
 	tmpbin="$build_tmp/neoswitch$exe"
 	if (cd "$root" && go build -trimpath -ldflags "-s -w -X main.version=$version+source.$plugin_dir" -o "$tmpbin" ./cmd/neoswitch) >&2; then
 		rm -f "$build_failed"
@@ -193,11 +195,13 @@ if builds; then
 			fi
 		fi
 		rm -rf "$build_tmp"
+		trap - EXIT INT TERM
 		prune "$bin"
 		exec "$bin" "$@"
 	fi
 	# The marketplace pins the plugin to a release, so the prebuilt binary of that release is the same NeoSwitch.
 	rm -rf "$build_tmp"
+	trap - EXIT INT TERM
 	go version >"$build_failed" 2>/dev/null || : >"$build_failed"
 	echo "NeoSwitch could not build itself with $(go version 2>/dev/null || echo the installed Go), so it uses the prebuilt NeoSwitch $version." >&2
 fi
@@ -258,8 +262,8 @@ if [ ! -x "$release" ]; then
 	fi
 	if command -v chmod >/dev/null 2>&1; then chmod +x "$tmp/$asset"; fi
 	# Install the verified file with one rename within the cache folder. A second window that downloaded it too may have installed it already; its copy is the same verified binary.
-	if [ ! -e "$release" ]; then
-		mv "$tmp/$asset" "$release" 2>/dev/null || true
+	if [ ! -x "$release" ]; then
+		mv -f "$tmp/$asset" "$release" 2>/dev/null || true
 	fi
 	if [ ! -f "$release" ] || [ ! -x "$release" ]; then
 		rm -rf "$tmp"

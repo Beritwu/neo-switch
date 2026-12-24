@@ -1,0 +1,2 @@
+# The plugin scripts run under Git Bash on Windows, so a checkout there must keep their LF line endings.
+*.sh text eol=lf
