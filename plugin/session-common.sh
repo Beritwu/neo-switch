@@ -2,10 +2,10 @@
 case "${OSTYPE:-}" in
 cygwin* | msys* | mingw*)
 	case "$(command -v find 2>/dev/null || true)" in
-	'' | *[Ww][Ii][Nn]dows*) PATH="/usr/bin:/mingw64/bin:${PATH:-}" ;;
+	'' | */[Ss][Yy][Ss][Tt][Ee][Mm]32/*) PATH="/usr/bin:/ucrt64/bin:/mingw64/bin:${PATH:-}" ;;
 	esac
 	for tool in dirname sed tr cut mktemp rm mkdir mv basename head tail awk; do
-		command -v "$tool" >/dev/null 2>&1 || { PATH="/usr/bin:/mingw64/bin:${PATH:-}"; break; }
+		command -v "$tool" >/dev/null 2>&1 || { PATH="/usr/bin:/ucrt64/bin:/mingw64/bin:${PATH:-}"; break; }
 	done
 	;;
 esac

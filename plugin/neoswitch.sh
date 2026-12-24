@@ -2,14 +2,14 @@
 # Runs the NeoSwitch CLI bundled with this plugin. When Go is available, the binary is built from the plugin's own Go source on first use (and rebuilt when the source is newer) into the user's cache directory, which always matches the installed plugin exactly.
 # Without Go, the script downloads the release binary named by the repository's VERSION file for this OS and architecture, verifies it against the release's checksums.txt and caches it per version; when the download fails, it runs the previously downloaded version if one is cached. The marketplace pins the plugin to a release tag, so the plugin source is always the tree that release binary was built from.
 set -eu
-# On Windows the plugin runs under Git Bash. Make sure its core tools are found even when Claude Code started bash with the Windows PATH, where system tools such as find.exe would otherwise answer first.
+# On Windows the plugin runs under Git Bash. Make sure its core tools are found even when Claude Code started bash with the Windows PATH, where system tools such as find.exe would otherwise answer first. Git for Windows keeps curl in /ucrt64 since 2.56 and in /mingw64 before.
 case "${OSTYPE:-}" in
 cygwin* | msys* | mingw*)
 	case "$(command -v find 2>/dev/null || true)" in
-	'' | *[Ww][Ii][Nn]dows*) PATH="/usr/bin:/mingw64/bin:${PATH:-}" ;;
+	'' | */[Ss][Yy][Ss][Tt][Ee][Mm]32/*) PATH="/usr/bin:/ucrt64/bin:/mingw64/bin:${PATH:-}" ;;
 	esac
 	for tool in dirname sed tr cut mktemp rm mkdir mv basename head tail awk uname; do
-		command -v "$tool" >/dev/null 2>&1 || { PATH="/usr/bin:/mingw64/bin:${PATH:-}"; break; }
+		command -v "$tool" >/dev/null 2>&1 || { PATH="/usr/bin:/ucrt64/bin:/mingw64/bin:${PATH:-}"; break; }
 	done
 	;;
 esac
