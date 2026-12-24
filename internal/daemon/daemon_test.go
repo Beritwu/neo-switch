@@ -542,7 +542,7 @@ func TestProcessIdentityIsStableForOwnProcess(t *testing.T) {
 	}
 }
 
-// TestHelperSleep is the child process used by TestDaemonTracksLiveWindowAcrossChecks and TestDaemonReclaimsExitedWindow; it sleeps until the test kills it.
+// TestHelperSleep is the child process used by TestDaemonTracksAndReclaimsRealProcess; it sleeps until the test kills it.
 func TestHelperSleep(t *testing.T) {
 	if os.Getenv("NEOSWITCH_TEST_HELPER_SLEEP") != "1" {
 		return
