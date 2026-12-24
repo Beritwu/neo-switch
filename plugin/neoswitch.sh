@@ -2,11 +2,45 @@
 # Runs the NeoSwitch CLI bundled with this plugin. When Go is available, the binary is built from the plugin's own Go source on first use (and rebuilt when the source is newer) into the user's cache directory, which always matches the installed plugin exactly.
 # Without Go, the script downloads the release binary named by the repository's VERSION file for this OS and architecture, verifies it against the release's checksums.txt and caches it per version; when the download fails, it runs the previously downloaded version if one is cached. The marketplace pins the plugin to a release tag, so the plugin source is always the tree that release binary was built from.
 set -eu
+# On Windows the plugin runs under Git Bash. Make sure its core tools are found even when Claude Code started bash with the Windows PATH, where system tools such as find.exe would otherwise answer first. Git for Windows keeps curl in /ucrt64 since 2.56 and in /mingw64 before.
+case "${OSTYPE:-}" in
+cygwin* | msys* | mingw*)
+	case "$(command -v find 2>/dev/null || true)" in
+	'' | */[Ss][Yy][Ss][Tt][Ee][Mm]32/*) PATH="/usr/bin:/ucrt64/bin:/mingw64/bin:${PATH:-}" ;;
+	esac
+	for tool in dirname sed tr cut mktemp rm mkdir mv basename head tail awk uname; do
+		command -v "$tool" >/dev/null 2>&1 || { PATH="/usr/bin:/ucrt64/bin:/mingw64/bin:${PATH:-}"; break; }
+	done
+	;;
+esac
 # Tells the binary it runs from the plugin, which is what its update notice tells the user to update.
 export NEOSWITCH_PLUGIN=1
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/neoswitch"
-bin="$cache/neoswitch-$(printf '%s' "$root" | cksum | cut -d' ' -f1)"
+system=$(uname -s 2>/dev/null || echo unknown)
+exe=
+case $system in MINGW* | MSYS* | CYGWIN*) exe=.exe ;; esac
+# hash_stdin prints a short stable hash of stdin. cksum is the POSIX default; Windows Git Bash can rely on its bundled git or b2sum when coreutils is trimmed.
+hash_stdin() {
+	if command -v cksum >/dev/null 2>&1; then
+		cksum | cut -d' ' -f1
+	elif command -v sha256sum >/dev/null 2>&1; then
+		sha256sum | cut -d' ' -f1 | cut -c1-16
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 | cut -d' ' -f1 | cut -c1-16
+	elif command -v b2sum >/dev/null 2>&1; then
+		b2sum | cut -d' ' -f1 | cut -c1-16
+	elif command -v git >/dev/null 2>&1; then
+		git hash-object --stdin | cut -c1-16
+	else
+		return 1
+	fi
+}
+if ! root_hash=$(printf '%s' "$root" | hash_stdin); then
+	echo "NeoSwitch cannot name its cache binary because none of cksum, sha256sum, shasum, b2sum or git is installed; install Git for Windows (https://git-scm.com/download/win), or install Go from https://go.dev/dl so the plugin can build it." >&2
+	exit 1
+fi
+bin="$cache/neoswitch-$root_hash$exe"
 # Hooks that run after every reply or as a session ends pass --cached: they run this plugin's binary when it is here, otherwise the latest release cached, even one older than the plugin source, and otherwise do nothing, rather than build or download in the middle of the user's session. The latest matters for a window whose plugin was updated meanwhile: its hooks then start the takeover that moves every open window to the update (docs/design-session-routing.md, "Updates").
 # latest_cached prints the latest release among the binaries in the cache, or nothing.
 latest_cached() {
@@ -81,7 +115,7 @@ if [ "${1:-}" = "--ready" ]; then
 	if ! builds; then
 		for downloaded in "$cache"/neoswitch-"$version"-*; do
 			case $downloaded in *.tmp) continue ;; esac
-			if [ -x "$downloaded" ]; then
+			if [ -f "$downloaded" ] && [ -x "$downloaded" ]; then
 				exit 0
 			fi
 		done
@@ -133,7 +167,8 @@ prune() {
 		"$1" | *.tmp | *.build-failed) ;;
 		*)
 			if [ -f "$old" ] && ! "$1" is-newer "$("$old" version 2>/dev/null | cut -d' ' -f2)" "$keep" 2>/dev/null; then
-				rm -f "$old"
+				# Windows refuses to remove a binary still running in another window; leaving it is harmless.
+				rm -f "$old" 2>/dev/null || true
 			fi
 			;;
 		esac
@@ -145,41 +180,66 @@ if builds; then
 	echo "$preparing" >&2
 	# The version names the plugin's source: the release it follows plus the plugin directory, which Claude Code names after the installed version or commit.
 	plugin_dir=$(printf '%s' "$(basename "$root")" | tr -c 'A-Za-z0-9._-' '_')
-	if (cd "$root" && go build -trimpath -ldflags "-s -w -X main.version=$version+source.$plugin_dir" -o "$bin.tmp" ./cmd/neoswitch) >&2; then
+	# Build into a private folder and move the finished binary into place, so a second window starting at the same time never executes a half-written $bin.
+	build_tmp=$(mktemp -d "$cache/.build.XXXXXX")
+	trap 'rm -rf "$build_tmp"' EXIT
+	trap 'exit 1' INT TERM
+	tmpbin="$build_tmp/neoswitch$exe"
+	if (cd "$root" && go build -trimpath -ldflags "-s -w -X main.version=$version+source.$plugin_dir" -o "$tmpbin" ./cmd/neoswitch) >&2; then
 		rm -f "$build_failed"
-		mv "$bin.tmp" "$bin"
+		if ! mv -f "$tmpbin" "$bin" 2>/dev/null; then
+			if [ ! -x "$bin" ]; then
+				rm -rf "$build_tmp"
+				echo "NeoSwitch built itself but could not install the binary at $bin." >&2
+				exit 1
+			fi
+		fi
+		rm -rf "$build_tmp"
+		trap - EXIT INT TERM
 		prune "$bin"
 		exec "$bin" "$@"
 	fi
 	# The marketplace pins the plugin to a release, so the prebuilt binary of that release is the same NeoSwitch.
-	rm -f "$bin.tmp"
+	rm -rf "$build_tmp"
+	trap - EXIT INT TERM
 	go version >"$build_failed" 2>/dev/null || : >"$build_failed"
 	echo "NeoSwitch could not build itself with $(go version 2>/dev/null || echo the installed Go), so it uses the prebuilt NeoSwitch $version." >&2
 fi
 
-case $(uname -s) in
+case $system in
 Darwin) os=darwin ;;
 Linux) os=linux ;;
+MINGW* | MSYS* | CYGWIN*) os=windows ;;
 *) os= ;;
 esac
-case $(uname -m) in
+machine=$(uname -m 2>/dev/null || echo unknown)
+case $machine in
 x86_64 | amd64) arch=amd64 ;;
 arm64 | aarch64) arch=arm64 ;;
 *) arch= ;;
 esac
-if [ -z "$os" ] || [ -z "$arch" ]; then
-	unavailable "NeoSwitch has no prebuilt binary for $(uname -s) $(uname -m); install Go from https://go.dev/dl so the plugin can build it, then try again." "$@"
+if [ -z "$os" ] || [ -z "$arch" ] || { [ "$os" = windows ] && [ "$arch" != amd64 ]; }; then
+	platform_note=
+	if [ "$os" = windows ] && [ "$arch" = arm64 ]; then
+		platform_note=' (Windows ARM64 is not supported yet; use x64 Windows)'
+	fi
+	unavailable "NeoSwitch has no prebuilt binary for $system $machine$platform_note; install Go from https://go.dev/dl so the plugin can build it, then try again." "$@"
 fi
-release="$cache/neoswitch-$version-${os}_$arch"
+release="$cache/neoswitch-$version-${os}_$arch$exe"
 if [ ! -x "$release" ]; then
 	if command -v sha256sum >/dev/null 2>&1; then
 		sha256() { sha256sum "$1" | cut -d' ' -f1; }
 	elif command -v shasum >/dev/null 2>&1; then
 		sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
+	elif command -v certutil >/dev/null 2>&1; then
+		sha256() { certutil -hashfile "$1" SHA256 | sed -n '2p' | tr -d ' \r\n' | tr 'A-F' 'a-f'; }
 	else
-		unavailable "NeoSwitch cannot verify the prebuilt binary because neither sha256sum nor shasum is installed; install Go from https://go.dev/dl so the plugin can build it, then try again." "$@"
+		unavailable "NeoSwitch cannot verify the prebuilt binary because neither sha256sum, shasum nor certutil is installed; install Git for Windows (https://git-scm.com/download/win), or install Go from https://go.dev/dl so the plugin can build it, then try again." "$@"
 	fi
-	asset="neoswitch_${version}_${os}_$arch"
+	if ! command -v curl >/dev/null 2>&1; then
+		unavailable "NeoSwitch cannot download the prebuilt binary because curl is not installed; install Git for Windows (https://git-scm.com/download/win), or install Go from https://go.dev/dl so the plugin can build it, then try again." "$@"
+	fi
+	asset="neoswitch_${version}_${os}_$arch$exe"
 	base="https://github.com/yldm-ai/neo-switch/releases/download/$version"
 	mkdir -p "$cache"
 	tmp=$(mktemp -d "$cache/.download.XXXXXX")
@@ -200,8 +260,16 @@ if [ ! -x "$release" ]; then
 		trap - EXIT INT TERM
 		unavailable "NeoSwitch refused the downloaded $asset: its SHA-256 ($got) does not match checksums.txt (${want:-no entry}), so it was not run." "$@"
 	fi
-	chmod +x "$tmp/$asset"
-	mv "$tmp/$asset" "$release"
+	if command -v chmod >/dev/null 2>&1; then chmod +x "$tmp/$asset"; fi
+	# Install the verified file with one rename within the cache folder. A second window that downloaded it too may have installed it already; its copy is the same verified binary.
+	if [ ! -x "$release" ]; then
+		mv -f "$tmp/$asset" "$release" 2>/dev/null || true
+	fi
+	if [ ! -f "$release" ] || [ ! -x "$release" ]; then
+		rm -rf "$tmp"
+		trap - EXIT INT TERM
+		unavailable "NeoSwitch verified $asset but could not install it in $cache; check the folder's permissions and try again." "$@"
+	fi
 	rm -rf "$tmp"
 	trap - EXIT INT TERM
 	echo "NeoSwitch: verified $asset." >&2

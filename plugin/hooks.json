@@ -5,7 +5,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/session-start.sh\" \"$PPID\"",
+            "shell": "bash",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/session-start.sh\" \"${CLAUDE_PID:-$PPID}\"",
             "timeout": 300
           }
         ]
@@ -16,6 +17,7 @@
         "hooks": [
           {
             "type": "command",
+            "shell": "bash",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/stop.sh\"",
             "timeout": 30
           }
@@ -27,7 +29,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/session-end.sh\" \"$PPID\"",
+            "shell": "bash",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/session-end.sh\" \"${CLAUDE_PID:-$PPID}\"",
             "timeout": 10
           }
         ]
@@ -38,7 +41,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/prompt-submit.sh\" \"$PPID\"",
+            "shell": "bash",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/plugin/prompt-submit.sh\" \"${CLAUDE_PID:-$PPID}\"",
             "timeout": 15
           }
         ]

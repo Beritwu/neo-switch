@@ -124,14 +124,8 @@ async function commandEnv($: EngineInterface): Promise<Record<string, string>> {
 
 // run runs the plugin's CLI and shows its progress and warnings once it is done. It is one $.process.run call, not a stream: a hook gets 10 s of its own time, and the time spent reading a spawned process's stream counts, while a $ call in flight does not, so the first run after an install or update, which builds or downloads NeoSwitch, or a first sign-in, which installs agy, was cut off. Those can take minutes; ready() says so before.
 async function run($: EngineInterface, env: Record<string, string>, args: string[], input?: string): Promise<Ran> {
-  const script = `${env.CLAUDE_PLUGIN_ROOT}/plugin/neoswitch.sh`
-  if (!(await ready($, env, script, args[0]))) $.ui.log('NeoSwitch: getting ready after an install or update; this can take up to a minute.')
-  const ran = await $.process.run([script, ...args], {
-    cwd: env.CLAUDE_PROJECT_DIR,
-    env,
-    timeoutMs: 600_000,
-    ...(input === undefined ? {} : { stdin: input }),
-  })
+  if (!(await ready($, env, args[0]))) $.ui.log('NeoSwitch: getting ready after an install or update; this can take up to a minute.')
+  const ran = await execScript($, env, args, { timeoutMs: 600_000, input })
   const errors: string[] = []
   for (const line of ran.stderr.split('\n')) {
     if (line.startsWith(ERROR_PREFIX)) errors.push(line.slice(ERROR_PREFIX.length))
@@ -141,14 +135,154 @@ async function run($: EngineInterface, env: Record<string, string>, args: string
   return { code: ran.exitCode, stdout: ran.stdout, errors }
 }
 
+// execScript runs plugin/neoswitch.sh with args. On Windows that script needs Git for Windows' bash, and the vetted bash is run with Git's tools added to PATH. The error when Git Bash is missing names what to install and which variable points at an existing copy.
+async function execScript($: EngineInterface, env: Record<string, string>, args: string[], options: { timeoutMs: number; input?: string }) {
+  const script = `${env.CLAUDE_PLUGIN_ROOT}/plugin/neoswitch.sh`
+  let argv = [script, ...args]
+  let childEnv = env
+  if (isWindows(env)) {
+    const bash = await findGitBash($, env)
+    if (!bash) throw gitBashMissing()
+    argv = [bash, script, ...args]
+    childEnv = withBashPath(env, bash)
+  }
+  return $.process.run(argv, {
+    cwd: env.CLAUDE_PROJECT_DIR,
+    env: childEnv,
+    timeoutMs: options.timeoutMs,
+    ...(options.input === undefined ? {} : { stdin: options.input }),
+  })
+}
+
 // ready reports whether the CLI starts at once; any problem counts as ready, so it never adds a note of its own.
-async function ready($: EngineInterface, env: Record<string, string>, script: string, subcommand?: string): Promise<boolean> {
+async function ready($: EngineInterface, env: Record<string, string>, subcommand?: string): Promise<boolean> {
   try {
-    const argv = subcommand ? [script, '--ready', subcommand] : [script, '--ready']
-    return (await $.process.run(argv, { cwd: env.CLAUDE_PROJECT_DIR, env, timeoutMs: 10_000 })).exitCode === 0
+    if (isWindows(env) && !(await findGitBash($, env))) return true
+    const argv = subcommand ? ['--ready', subcommand] : ['--ready']
+    return (await execScript($, env, argv, { timeoutMs: 10_000 })).exitCode === 0
   } catch {
     return true
   }
+}
+
+function isWindows(env: Record<string, string>): boolean {
+  const os = (env.OS ?? '').toLowerCase()
+  if (os !== '') return os === 'windows_nt'
+  // Some Claude Code builds omit OS from hookEnv; a drive-letter plugin root still marks Windows.
+  return /^[A-Za-z]:[\\/]/.test(env.CLAUDE_PLUGIN_ROOT ?? '')
+}
+
+let gitBash: string | undefined
+let windowsPath = ''
+
+// windowsLookup reads only the Windows variables and executable search paths needed to find Git Bash.
+// hookEnv on Windows carries the variables Claude Code adds for hooks, not the process-wide PATH or ProgramFiles, so they are read from cmd.exe once. `set` prints a value as it is; echoing %PATH% would run whatever follows an & in it.
+// It and the bash probes run in the plugin's folder: Windows and `where` look in the working directory before PATH, and a project must not get its own cmd.exe, git.exe or bash.exe run by being open.
+async function windowsLookup($: EngineInterface, env: Record<string, string>): Promise<{ values: Record<string, string>; git: string[]; bash: string[] }> {
+  const values: Record<string, string> = {}
+  const git: string[] = []
+  const bash: string[] = []
+  const script = ['set PATH', 'set CLAUDE_CODE_GIT_BASH_PATH', 'set ProgramFiles', 'set ProgramW6432', 'set LOCALAPPDATA', 'echo __NEO_WHERE_GIT__', 'where git', 'echo __NEO_WHERE_BASH__', 'where bash'].join('& ')
+  try {
+    const ran = await $.process.run(['cmd.exe', '/d', '/s', '/c', script], { cwd: env.CLAUDE_PLUGIN_ROOT, env, timeoutMs: 5_000 })
+    let section = 'vars'
+    for (const rawLine of ran.stdout.replace(/\r/g, '').split('\n')) {
+      const line = rawLine.trim()
+      if (line === '__NEO_WHERE_GIT__') {
+        section = 'git'
+        continue
+      }
+      if (line === '__NEO_WHERE_BASH__') {
+        section = 'bash'
+        continue
+      }
+      if (section === 'vars') {
+        // `set NAME` prints every variable whose name starts with NAME, in the case it was defined with.
+        const at = line.indexOf('=')
+        if (at > 0) values[line.slice(0, at).toUpperCase()] = line.slice(at + 1).trim()
+      } else if (/^[A-Za-z]:[\\/].+\.exe$/i.test(line)) {
+        if (section === 'git') git.push(line)
+        else bash.push(line)
+      }
+    }
+  } catch {
+    // Leave the lookup empty; an explicit CLAUDE_CODE_GIT_BASH_PATH is still probed below.
+  }
+  return { values, git, bash }
+}
+
+// findGitBash locates Git for Windows' bash.exe in CLAUDE_CODE_GIT_BASH_PATH, the standard install folders, where git, then PATH entries that name Git. A System32 bash is the WSL launcher, whose paths the native Windows scripts cannot use, so it is skipped.
+async function findGitBash($: EngineInterface, env: Record<string, string>): Promise<string | undefined> {
+  if (gitBash !== undefined) return gitBash
+  const looked = await windowsLookup($, env)
+  const values = looked.values
+  windowsPath = values.PATH ?? ''
+  const candidates: string[] = []
+  const explicit = ((env.CLAUDE_CODE_GIT_BASH_PATH ?? '').trim() || values.CLAUDE_CODE_GIT_BASH_PATH || '').trim().replace(/^"|"$/g, '')
+  if (explicit !== '') candidates.push(explicit)
+  const addInstall = (root: string | undefined) => {
+    if (!root) return
+    const base = root.replace(/[\\/]+$/, '')
+    candidates.push(`${base}\\Git\\bin\\bash.exe`, `${base}\\Git\\usr\\bin\\bash.exe`)
+  }
+  addInstall(values.PROGRAMFILES)
+  addInstall(values.PROGRAMW6432)
+  addInstall(values['PROGRAMFILES(X86)'])
+  const local = (values.LOCALAPPDATA ?? '').replace(/[\\/]+$/, '')
+  if (local !== '') {
+    candidates.push(`${local}\\Programs\\Git\\bin\\bash.exe`, `${local}\\Programs\\Git\\usr\\bin\\bash.exe`)
+  }
+  for (const executable of looked.git) {
+    const dir = executable.replace(/[\\/][^\\/]*$/, '')
+    const base = /[\\/](cmd|bin)$/i.test(dir) ? dir.replace(/[\\/](cmd|bin)$/i, '') : dir
+    candidates.push(`${base}\\bin\\bash.exe`, `${base}\\usr\\bin\\bash.exe`)
+  }
+  for (const executable of looked.bash) {
+    if (!/[\\/]windows[\\/](system32|syswow64)[\\/]/i.test(executable)) candidates.push(executable)
+  }
+  for (const raw of (values.PATH ?? '').split(';')) {
+    const dir = raw.trim().replace(/^"|"$/g, '')
+    if (dir === '' || !/git|bash/i.test(dir) || /[\\/]windows[\\/](system32|syswow64)[\\/]?$/i.test(dir)) continue
+    candidates.push(`${dir}\\bash.exe`, `${dir}\\..\\bin\\bash.exe`, `${dir}\\..\\usr\\bin\\bash.exe`)
+  }
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    try {
+      const probe = await $.process.run([candidate, '--version'], { cwd: env.CLAUDE_PLUGIN_ROOT, env, timeoutMs: 5_000 })
+      if (probe.exitCode === 0 && /bash/i.test(probe.stdout)) {
+        gitBash = candidate
+        return candidate
+      }
+    } catch {
+      // Not an executable on this machine; try the next place Git for Windows installs bash.
+    }
+  }
+  return undefined
+}
+
+// withBashPath adds Git's usr/bin and ucrt64/bin (mingw64/bin before Git for Windows 2.56), where the scripts' POSIX tools live, ahead of the Windows PATH Claude Code passes, where tools such as find.exe have different rules.
+function withBashPath(env: Record<string, string>, bash: string): Record<string, string> {
+  const dir = bash.replace(/[\\/][^\\/]*$/, '')
+  const entries = [dir]
+  if (/[\\/]usr[\\/]bin$/i.test(dir)) {
+    const root = dir.replace(/[\\/]usr[\\/]bin$/i, '')
+    entries.push(`${root}\\ucrt64\\bin`, `${root}\\mingw64\\bin`)
+  } else if (/[\\/]bin$/i.test(dir)) {
+    const root = dir.slice(0, -4)
+    entries.push(`${root}\\usr\\bin`, `${root}\\ucrt64\\bin`, `${root}\\mingw64\\bin`)
+  }
+  const current = env.PATH || env.Path || windowsPath
+  const clean = { ...env }
+  delete clean.PATH
+  delete clean.Path
+  return { ...clean, PATH: [...entries, current].filter(part => part !== '').join(';') }
+}
+
+function gitBashMissing(): Error {
+  return new Error("Git Bash was not found. NeoSwitch's Windows plugin needs Git for Windows (https://git-scm.com/download/win), or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe, then try again")
 }
 
 // answer shows what the CLI said; command is the one to run again when it stopped without saying why.
@@ -214,7 +348,7 @@ function message(err: unknown): string {
 async function refreshLabel($: EngineInterface): Promise<void> {
   try {
     const env = await commandEnv($)
-    const ran = await $.process.run([`${env.CLAUDE_PLUGIN_ROOT}/plugin/neoswitch.sh`, '--cached', 'label'], { cwd: env.CLAUDE_PROJECT_DIR, env, timeoutMs: 10_000 })
+    const ran = await execScript($, env, ['--cached', 'label'], { timeoutMs: 10_000 })
     const line = ran.stdout.trim()
     // A binary from before the command prints its usage and fails.
     if (ran.exitCode !== 0 || (line !== '' && (!line.endsWith(' answers this session') || line.includes('\n')))) return
