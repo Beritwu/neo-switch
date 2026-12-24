@@ -54,7 +54,7 @@ type releaseRunner struct {
 
 func newReleaseRunner(t *testing.T, root, cache string) *releaseRunner {
 	t.Helper()
-	shell, tools := pluginShell(t)
+	shell, tools := pathControlledShell(t)
 	r := &releaseRunner{
 		t:        t,
 		shell:    shell,
@@ -261,6 +261,9 @@ func TestWindowsPluginRefusesBadChecksumAndKeepsEarlierRelease(t *testing.T) {
 
 // A cached release that lost its executable bit is replaced by the verified download, not left to fail every later run.
 func TestPluginReplacesNonExecutableRelease(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Git Bash takes any .exe file for executable, so the cached release cannot lose that bit")
+	}
 	r := newReleaseRunner(t, t.TempDir(), t.TempDir())
 	if err := os.MkdirAll(filepath.Dir(r.releasePath()), 0o755); err != nil {
 		t.Fatal(err)
@@ -341,7 +344,7 @@ func minimalToolPath(t *testing.T, shell, tools string, names ...string) string 
 // A missing verifier (no sha256sum, shasum or certutil) or a missing curl must fail with a specific
 // reason and recovery steps, never running an unverified download.
 func TestWindowsPluginMissingToolsExplainRecovery(t *testing.T) {
-	shell, tools := pluginShell(t)
+	shell, tools := pathControlledShell(t)
 	baseTools := []string{"find", "dirname", "sed", "tr", "cut", "mktemp", "rm", "mkdir", "mv", "basename", "head", "tail", "awk", "uname", "cat"}
 	for _, tc := range []struct {
 		name  string

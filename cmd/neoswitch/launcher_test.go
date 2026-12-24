@@ -50,6 +50,19 @@ func pluginShell(t *testing.T) (shell, tools string) {
 	return "", ""
 }
 
+// pathControlledShell is pluginShell for tests that put stand-ins such as a fake curl first on PATH. Git for Windows' bin\bash.exe is a wrapper that puts Git's own tools ahead of the PATH it is given, which would run the real curl, so these tests start the usr\bin\bash.exe behind it.
+func pathControlledShell(t *testing.T) (shell, tools string) {
+	t.Helper()
+	shell, tools = pluginShell(t)
+	if runtime.GOOS == "windows" {
+		direct := filepath.Join(filepath.Dir(filepath.Dir(shell)), "usr", "bin", "bash.exe")
+		if info, err := os.Stat(direct); err == nil && !info.IsDir() {
+			return direct, shellTools(direct)
+		}
+	}
+	return shell, tools
+}
+
 // shellTools lists the folders next to bash that hold Git for Windows' POSIX tools.
 func shellTools(shell string) string {
 	dir := filepath.Dir(shell)
@@ -152,7 +165,7 @@ func pluginScriptCommand(shell, script string, args ...string) *exec.Cmd {
 // launcher copies plugin/neoswitch.sh and the session start hook into a plugin tree of its own, on a PATH with a curl that always fails, as for a user offline right after an update, and with a Go whose builds fail when brokenGo is set (no Go otherwise). It returns a function that runs a script of the plugin folder with a cache folder of the test's choosing.
 func launcher(t *testing.T, brokenGo bool) func(cache string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
-	shell, tools := pluginShell(t)
+	shell, tools := pathControlledShell(t)
 	root := t.TempDir()
 	for _, dir := range []string{"plugin", "cmd", "internal"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
@@ -275,7 +288,7 @@ func TestLauncherFailsOtherCommandsWithoutNeoSwitch(t *testing.T) {
 }
 
 func TestLauncherAttachDelegatesToStrictlyNewerCachedBinary(t *testing.T) {
-	shell, tools := pluginShell(t)
+	shell, tools := pathControlledShell(t)
 	newCacheWithNewerStub := func(t *testing.T, ver string) (string, string) {
 		t.Helper()
 		cache := t.TempDir()
