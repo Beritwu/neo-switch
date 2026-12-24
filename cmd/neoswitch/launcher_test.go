@@ -79,6 +79,7 @@ func shellTools(shell string) string {
 		if strings.EqualFold(filepath.Base(root), "usr") {
 			root = filepath.Dir(root)
 		}
+		add(filepath.Join(root, "ucrt64", "bin"))
 		add(filepath.Join(root, "mingw64", "bin"))
 		add(filepath.Join(root, "clangarm64", "bin"))
 		add(filepath.Join(root, "cmd"))

@@ -263,15 +263,16 @@ async function findGitBash($: EngineInterface, env: Record<string, string>): Pro
   return undefined
 }
 
-// withBashPath adds Git's usr/bin and mingw64/bin, where the scripts' POSIX tools live, ahead of the Windows PATH Claude Code passes, where tools such as find.exe have different rules.
+// withBashPath adds Git's usr/bin and ucrt64/bin (mingw64/bin before Git for Windows 2.56), where the scripts' POSIX tools live, ahead of the Windows PATH Claude Code passes, where tools such as find.exe have different rules.
 function withBashPath(env: Record<string, string>, bash: string): Record<string, string> {
   const dir = bash.replace(/[\\/][^\\/]*$/, '')
   const entries = [dir]
   if (/[\\/]usr[\\/]bin$/i.test(dir)) {
-    entries.push(`${dir.replace(/[\\/]usr[\\/]bin$/i, '')}\\mingw64\\bin`)
+    const root = dir.replace(/[\\/]usr[\\/]bin$/i, '')
+    entries.push(`${root}\\ucrt64\\bin`, `${root}\\mingw64\\bin`)
   } else if (/[\\/]bin$/i.test(dir)) {
     const root = dir.slice(0, -4)
-    entries.push(`${root}\\usr\\bin`, `${root}\\mingw64\\bin`)
+    entries.push(`${root}\\usr\\bin`, `${root}\\ucrt64\\bin`, `${root}\\mingw64\\bin`)
   }
   const current = env.PATH || env.Path || windowsPath
   const clean = { ...env }
