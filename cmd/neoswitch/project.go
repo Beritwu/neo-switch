@@ -771,13 +771,13 @@ func spawnDaemon(dir string, args ...string) error {
 	if err != nil {
 		return err
 	}
-	logFile, err := os.OpenFile(filepath.Join(dir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := openLogFile(filepath.Join(dir, "daemon.log"))
 	if err != nil {
 		return err
 	}
 	defer logFile.Close()
 	cmd := exec.Command(self, append([]string{"daemon"}, args...)...)
-	cmd.Dir = dir
+	cmd.Dir = daemonWorkDir(dir)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.Env = withoutClaudeCode(os.Environ())
@@ -788,11 +788,13 @@ func spawnDaemon(dir string, args ...string) error {
 	return cmd.Process.Release()
 }
 
-// withoutClaudeCode drops Claude Code's API settings and session variables from environ, for the background processes NeoSwitch starts from a session.
+// withoutClaudeCode drops Claude Code's API settings and session variables from environ, for the background processes NeoSwitch starts from a session. Names are compared without case so a mixed-case Windows environment entry is dropped too.
 func withoutClaudeCode(environ []string) []string {
 	var env []string
 	for _, kv := range environ {
-		if strings.HasPrefix(kv, "ANTHROPIC_") || strings.HasPrefix(kv, "CLAUDE_") {
+		name, _, _ := strings.Cut(kv, "=")
+		upper := strings.ToUpper(name)
+		if strings.HasPrefix(upper, "ANTHROPIC_") || strings.HasPrefix(upper, "CLAUDE_") {
 			continue
 		}
 		env = append(env, kv)

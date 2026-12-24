@@ -11,6 +11,14 @@ import (
 	"time"
 )
 
+// requireHandover skips a handover integration test on platforms where daemons do not hand over (Windows): updates there apply after every window closes instead.
+func requireHandover(t *testing.T) {
+	t.Helper()
+	if !HandoverSupported() {
+		t.Skip("daemon handover is disabled on Windows; updates apply after all Claude Code windows close")
+	}
+}
+
 // runDaemon starts a daemon in the background and returns its result channel.
 func runDaemon(t *testing.T, s State, proxy http.Handler, opts Options) (cancel func(), done <-chan error) {
 	t.Helper()
@@ -44,6 +52,7 @@ func waitVersion(t *testing.T, s State, version string) Info {
 }
 
 func TestNewerDaemonTakesOverSessionsWithoutReleasingThem(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	procs := &fakeProcs{alive: map[int]bool{100: true, 200: true}}
 	var released releases
@@ -96,6 +105,7 @@ func TestNewerDaemonTakesOverSessionsWithoutReleasingThem(t *testing.T) {
 }
 
 func TestDaemonHandsOverOnlyToANewerVersionUnlessAsked(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	alive := func(int) bool { return true }
 	running := Options{StartupGrace: time.Minute, Alive: alive, Version: "v0.4.6"}
@@ -124,6 +134,7 @@ func TestDaemonHandsOverOnlyToANewerVersionUnlessAsked(t *testing.T) {
 }
 
 func TestHandoverNeedsTheKeyFromTheStateFolder(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	runDaemon(t, s, http.NotFoundHandler(), Options{StartupGrace: time.Minute, Alive: func(int) bool { return true }, Version: "v0.4.5"})
 	waitVersion(t, s, "v0.4.5")
@@ -141,6 +152,7 @@ func TestHandoverNeedsTheKeyFromTheStateFolder(t *testing.T) {
 }
 
 func TestReplyInProgressFinishesOnThePredecessor(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	alive := func(int) bool { return true }
 	entered, finish := make(chan struct{}), make(chan struct{})
@@ -181,6 +193,7 @@ func TestReplyInProgressFinishesOnThePredecessor(t *testing.T) {
 }
 
 func TestDaemonTakesThePortBackWhenTheSuccessorNeverListens(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	wait := successorWait
 	successorWait = 200 * time.Millisecond
@@ -254,6 +267,7 @@ func TestOnlyOneTakeoverAtATime(t *testing.T) {
 
 // The successor's sessions are the predecessor's, not the disk's: an opt-out the predecessor saved while a successor waited, or a stale file, must not put a session back on Gemini.
 func TestSuccessorTakesTheHandedOverSessionsNotTheDisk(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	alive := func(int) bool { return true }
 	_, oldDone := runDaemon(t, s, http.NotFoundHandler(), Options{StartupGrace: time.Minute, Alive: alive, Version: "v0.4.5"})
@@ -303,6 +317,7 @@ func TestTakeoverLockIsRemovedOnlyByItsHolder(t *testing.T) {
 }
 
 func TestHandoverPreservesUnplacedStateAndExitsWithoutIdleGrace(t *testing.T) {
+	requireHandover(t)
 	s := testState(t)
 	procs := &fakeProcs{alive: map[int]bool{100: true}}
 	opts := Options{StartupGrace: time.Minute, IdleGrace: time.Hour, PollInterval: 20 * time.Millisecond, Alive: procs.Alive}

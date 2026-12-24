@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -36,6 +35,8 @@ type Options struct {
 	PollInterval time.Duration
 	// Alive reports whether a process exists; tests replace it.
 	Alive func(pid int) bool
+	// Identity returns a token that changes when a PID is reused, such as the process creation time on Windows. ok is false when the platform or access cannot tell, and the daemon then relies on Alive alone. Tests replace it together with Alive; when only Alive is replaced, identity tracking is off.
+	Identity func(pid int) (string, bool)
 	// Backend describes the upstream this daemon serves, reported by Status.
 	Backend string
 	// Version is the NeoSwitch version of the daemon binary, reported by Status so a session started after an update can tell it is served by the earlier version.
@@ -74,8 +75,16 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 	if opts.PollInterval == 0 {
 		opts.PollInterval = 10 * time.Second
 	}
+	customAlive := opts.Alive != nil
 	if opts.Alive == nil {
 		opts.Alive = processAlive
+	}
+	if opts.Identity == nil {
+		if customAlive {
+			opts.Identity = func(int) (string, bool) { return "", false }
+		} else {
+			opts.Identity = processIdentity
+		}
 	}
 	if opts.Release == nil {
 		opts.Release = func(string) {}
@@ -85,6 +94,7 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 	}
 	sessions := newSessionSet(s.dir, opts.Release)
 	sessions.idleGrace = opts.IdleGrace
+	sessions.identity = opts.Identity
 	protocol := 0
 	if HandoverSupported() {
 		protocol = HandoverProtocol
@@ -104,6 +114,8 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 		sessions.load(opts.Alive)
 	}
 	successor := make(chan string, 1)
+	stopNow := make(chan struct{}, 1)
+	deadline := time.Now().Add(opts.StartupGrace)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+attachPath, func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r, s.Token) {
@@ -142,6 +154,13 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 			return
 		}
 		sessions.remove(body.PID)
+		// End the daemon now when that was its last session, rather than at the next poll: Windows cannot remove a state folder a running process holds open.
+		if !sessions.isFrozen() && sessions.prune(opts.Alive, time.Now().After(deadline)) {
+			select {
+			case stopNow <- struct{}{}:
+			default:
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST "+optOutPath, func(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +207,6 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 	defer cancel()
 	ticker := time.NewTicker(opts.PollInterval)
 	defer ticker.Stop()
-	deadline := time.Now().Add(opts.StartupGrace)
 	for {
 		select {
 		case err := <-served:
@@ -196,6 +214,8 @@ func Run(ctx context.Context, s State, proxy http.Handler, opts Options) error {
 		case <-ctx.Done():
 			// Stopped from outside, as at logout or shutdown: the sessions go too, so their projects return to Claude.
 			sessions.stop()
+			return shutdown(server)
+		case <-stopNow:
 			return shutdown(server)
 		case <-ticker.C:
 			if sessions.prune(opts.Alive, time.Now().After(deadline)) {
@@ -315,10 +335,11 @@ type optOutReply struct {
 	WasOptedIn bool `json:"was_opted_in"`
 }
 
-// optIn is a session that ran /neoswitch:on, in project. Its model requests go to Gemini while its process runs.
+// optIn is a session that ran /neoswitch:on, in project. Its model requests go to Gemini while its process runs. Start is the process identity captured when the session attached, so a later process that reused the PID does not keep the session alive.
 type optIn struct {
 	PID     int    `json:"pid"`
 	Project string `json:"project"`
+	Start   string `json:"start,omitempty"`
 }
 
 // sessionSet holds the attached Claude Code processes, the projects each one turned on, and the sessions opted in to Gemini. Its state outlives the daemon on disk: the opt-ins, and the projects whose settings point here, so a daemon started again after a crash keeps every session where it was and can still clean up after the ones that ended.
@@ -337,10 +358,13 @@ type sessionSet struct {
 	// lastUnplaced is when a request last came from a session the registry does not name; idleGrace keeps the daemon up that long after it.
 	lastUnplaced time.Time
 	idleGrace    time.Duration
+	// starts holds the process identity each tracked PID had when this daemon first saw it, so PID reuse is noticed at the next check.
+	starts   map[int]string
+	identity func(pid int) (string, bool)
 }
 
 func newSessionSet(dir string, release func(string)) *sessionSet {
-	return &sessionSet{pids: map[int]map[string]bool{}, optIns: map[string]*optIn{}, projects: map[string]bool{}, release: release, dir: dir}
+	return &sessionSet{pids: map[int]map[string]bool{}, optIns: map[string]*optIn{}, projects: map[string]bool{}, starts: map[int]string{}, identity: processIdentity, release: release, dir: dir}
 }
 
 // add reports false when the daemon is closing.
@@ -351,11 +375,15 @@ func (s *sessionSet) add(r attachRequest) bool {
 		return false
 	}
 	// A session attaching without opting in only keeps the daemon running: whether a project's settings stay is decided by its opted-in sessions alone, so a window that merely started while they existed cannot remove them under another session that needs them.
+	if s.reused(r.PID) {
+		s.drop(r.PID)
+	}
+	s.remember(r.PID)
 	if s.pids[r.PID] == nil {
 		s.pids[r.PID] = map[string]bool{}
 	}
 	if r.OptIn {
-		s.optIns[r.Session] = &optIn{PID: r.PID, Project: r.Project}
+		s.optIns[r.Session] = &optIn{PID: r.PID, Project: r.Project, Start: s.starts[r.PID]}
 		if r.Project != "" {
 			s.projects[r.Project] = true
 		}
@@ -383,6 +411,10 @@ func (s *sessionSet) optedIn(session string) bool {
 // lookup finds the opt-in of session. A /clear gives the same process a new session id, so an id the daemon does not know is placed through the registry the SessionStart hook keeps, and the opt-in of its process moves to it. The caller holds mu.
 func (s *sessionSet) lookup(session string) *optIn {
 	if o := s.optIns[session]; o != nil {
+		// A PID that now names another process must not route this session either.
+		if !s.identityMatches(o.PID, o.Start) {
+			return nil
+		}
 		return o
 	}
 	pid := registeredPID(s.dir, session)
@@ -391,6 +423,10 @@ func (s *sessionSet) lookup(session string) *optIn {
 	}
 	for id, o := range s.optIns {
 		if o.PID == pid {
+			// The session id changed in the same process, such as after /clear. A PID that now names a newer process must not inherit the old opt-in.
+			if !s.identityMatches(pid, o.Start) {
+				continue
+			}
 			delete(s.optIns, id)
 			s.optIns[session] = o
 			s.save()
@@ -411,7 +447,11 @@ func (s *sessionSet) sawRequest(session string) bool {
 		return true
 	}
 	if pid := registeredPID(s.dir, session); pid > 1 {
-		if s.pids[pid] == nil {
+		if s.pids[pid] == nil || s.reused(pid) {
+			if s.reused(pid) {
+				s.drop(pid)
+			}
+			s.remember(pid)
 			s.pids[pid] = map[string]bool{}
 			s.attached = true
 		}
@@ -470,12 +510,12 @@ func (s *sessionSet) prune(alive func(int) bool, graceOver bool) bool {
 		return false
 	}
 	for pid := range s.pids {
-		if !alive(pid) {
+		if !alive(pid) || !s.sameProcess(pid) {
 			s.drop(pid)
 		}
 	}
 	for _, o := range s.optIns {
-		if !alive(o.PID) {
+		if !alive(o.PID) || !s.sameProcess(o.PID) {
 			s.drop(o.PID)
 		}
 	}
@@ -484,7 +524,7 @@ func (s *sessionSet) prune(alive func(int) bool, graceOver bool) bool {
 		s.releaseIfUnused(project)
 	}
 	pruneRegistry(s.dir, alive)
-	idle := time.Since(s.lastUnplaced) > s.idleGrace
+	idle := s.lastUnplaced.IsZero() || time.Since(s.lastUnplaced) >= s.idleGrace
 	if (!s.attached && graceOver && idle) || (s.attached && len(s.pids) == 0 && len(s.optIns) == 0 && idle) {
 		s.closing = true
 	}
@@ -510,6 +550,7 @@ func (s *sessionSet) stop() {
 // drop removes pid and its opt-ins, and releases each of its projects that no remaining session needs. The caller holds mu.
 func (s *sessionSet) drop(pid int) {
 	delete(s.pids, pid)
+	delete(s.starts, pid)
 	optedProjects := map[string]bool{}
 	for session, o := range s.optIns {
 		if o.PID == pid {
@@ -538,7 +579,7 @@ func (s *sessionSet) freeze() (h Handover, ok bool) {
 		h.PIDs = append(h.PIDs, pid)
 	}
 	for session, o := range s.optIns {
-		h.OptIns[session] = &optIn{PID: o.PID, Project: o.Project}
+		h.OptIns[session] = &optIn{PID: o.PID, Project: o.Project, Start: o.Start}
 	}
 	for project := range s.projects {
 		h.Projects = append(h.Projects, project)
@@ -572,12 +613,19 @@ func (s *sessionSet) adopt(h *Handover, alive func(int) bool) {
 	s.optIns, s.projects = map[string]*optIn{}, map[string]bool{}
 	for _, pid := range h.PIDs {
 		if alive(pid) && s.pids[pid] == nil {
+			s.remember(pid)
 			s.pids[pid] = map[string]bool{}
 			s.attached = true
 		}
 	}
 	for session, o := range h.OptIns {
 		if o != nil && alive(o.PID) {
+			if o.Start == "" {
+				if start, ok := s.identity(o.PID); ok {
+					o.Start = start
+				}
+				s.starts[o.PID] = o.Start
+			}
 			s.optIns[session] = o
 			s.attached = true
 		}
@@ -620,10 +668,27 @@ func (s *sessionSet) load(alive func(int) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for session, o := range saved.OptIns {
-		if o != nil && alive(o.PID) {
-			s.optIns[session] = o
-			s.attached = true
+		if o == nil || !alive(o.PID) {
+			continue
 		}
+		// A saved identity that no longer matches means the PID now belongs to another process.
+		if o.Start != "" {
+			if got, ok := s.identity(o.PID); ok && got != o.Start {
+				continue
+			}
+		}
+		// State from an earlier version carries no identity; remember the process now so its next PID reuse is noticed.
+		if o.Start == "" {
+			if start, ok := s.identity(o.PID); ok {
+				o.Start = start
+			}
+		}
+		s.starts[o.PID] = o.Start
+		if s.pids[o.PID] == nil {
+			s.pids[o.PID] = map[string]bool{}
+		}
+		s.optIns[session] = o
+		s.attached = true
 	}
 	for _, project := range saved.Projects {
 		s.projects[project] = true
@@ -644,14 +709,49 @@ func (s *sessionSet) save() {
 	_ = WriteFileAtomic(optInsPath(s.dir), data, 0o600)
 }
 
-func processAlive(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
+// remember records the current process identity of pid, when the platform has one and the process has not been seen yet. The caller holds mu.
+func (s *sessionSet) remember(pid int) {
+	if _, seen := s.starts[pid]; seen {
+		return
 	}
-	err = process.Signal(syscall.Signal(0))
-	// EPERM means the process exists but belongs to someone else, which still counts as alive.
-	return err == nil || errors.Is(err, syscall.EPERM)
+	start, ok := s.identity(pid)
+	if !ok {
+		s.starts[pid] = ""
+		return
+	}
+	s.starts[pid] = start
+}
+
+// sameProcess reports whether pid still names the process that was first recorded for it. A different creation time means the original process exited and its PID was reused. The caller holds mu.
+func (s *sessionSet) sameProcess(pid int) bool {
+	want := s.starts[pid]
+	if want == "" || s.identity == nil {
+		return true
+	}
+	got, ok := s.identity(pid)
+	if !ok {
+		// The identity cannot be read right now; alive already decided the process exists, so do not drop a live session.
+		return true
+	}
+	return got == want
+}
+
+// reused reports whether pid is now a different process from the one remembered for it. The caller holds mu.
+func (s *sessionSet) reused(pid int) bool {
+	_, seen := s.starts[pid]
+	return seen && !s.sameProcess(pid)
+}
+
+// identityMatches reports whether the process called pid still has the identity recorded as start. An empty start, or an identity that cannot be read, matches: the daemon keeps what it cannot prove stale. The caller holds mu.
+func (s *sessionSet) identityMatches(pid int, start string) bool {
+	if start == "" || s.identity == nil {
+		return true
+	}
+	got, ok := s.identity(pid)
+	if !ok {
+		return true
+	}
+	return got == start
 }
 
 func authorized(r *http.Request, token string) bool {
