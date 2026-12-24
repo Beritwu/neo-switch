@@ -8,7 +8,7 @@ NeoSwitch vous permet de basculer individuellement vos sessions Claude Code vers
 
 [![Configurer NeoSwitch en trois étapes](../docs/media/neoswitch-demo.gif)](../docs/media/neoswitch-demo.mp4)
 
-Basculez une session à la fois — les autres fenêtres du même projet continuent d'utiliser Claude. Le plugin fonctionne sous macOS et Linux ; Windows n'est pas encore pris en charge.
+Basculez une session à la fois — les autres fenêtres du même projet continuent d'utiliser Claude. Le plugin fonctionne sous macOS et Linux, ainsi que sous Windows 11 x64 avec Git for Windows (Git Bash) et Claude Code 2.1.326 ou plus récent ; voir [docs/windows.md](../docs/windows.md) pour les prérequis, les limitations connues et les notes de mise à jour/retour arrière.
 
 ## Points forts
 
@@ -17,7 +17,7 @@ Basculez une session à la fois — les autres fenêtres du même projet continu
 - **Commandes natives instantanées et quota en direct.** Avec Claude Code 2.1.326 ou plus récent, `/neoswitch:login`, `/neoswitch:on`, `/neoswitch:off` et `/neoswitch:status` répondent directement sans tour de modèle, une ligne sous l'invite indique quel modèle répond, et `/neoswitch:status` affiche les barres de quota Antigravity sur 5 heures et hebdomadaires avec heures de réinitialisation sans dépenser de quota (`-v` ajoute tous les groupes et crédits).
 - **Conçu pour de longues sessions réelles.** La réutilisation et le découpage des sessions ACP évitent la troncature à 192 Ko d'`agy`, un agent allégé ramène la surcharge d'`agy` d'environ 14k à moins de 1k tokens, les pings SSE keepalive protègent les tours longs de workflow, les appels d'outils en parallèle réparent les échappements JSON, et les suggestions d'invite comme les titres de session passent par `gemini-4-hydrogen` (avec repli sur `gemini-4-carbon` / `gemini-3.8-flash`) pour économiser le quota de Gemini 4 Neon.
 - **Local, isolé, réversible.** Le trafic reste en TLS local dont la clé privée de CA est détruite après signature ; NeoSwitch ne lit, ne stocke et ne rejoue jamais les jetons OAuth de Google ; `agy` tourne dans un espace isolé dont les outils fichier et shell sont bloqués à la fois par l'agent allégé et par un hook `PreToolUse` vérifié ; vos propres `NODE_EXTRA_CA_CERTS` et `ANTHROPIC_CUSTOM_HEADERS` sont sauvegardés puis restaurés à l'arrêt.
-- **Prêt pour SSH et mises à jour sans coupure.** `/neoswitch:login` ouvre un navigateur et affiche un lien + code pour les machines distantes/SSH, les mises à jour du plugin transfèrent automatiquement le port du démon sans fermer les fenêtres ouvertes, et tout échec de compilation ou de téléchargement se replie sur une version en cache afin que `/neoswitch:off` reste toujours disponible.
+- **Prêt pour SSH et mises à jour sans coupure.** `/neoswitch:login` ouvre un navigateur et affiche un lien + code pour les machines distantes/SSH, les mises à jour du plugin transfèrent automatiquement le port du démon sans fermer les fenêtres ouvertes sous macOS et Linux (sous Windows, fermez toutes les fenêtres NeoSwitch et rouvrez-les après la mise à jour), et tout échec de compilation ou de téléchargement se replie sur une version en cache afin que `/neoswitch:off` reste toujours disponible.
 - **Plusieurs backends.** Utilisez votre compte Google via l'outil officiel `agy`, ou passez par `GEMINI_API_KEY`, Vertex AI ou le backend expérimental OpenAI Responses.
 
 ## Démarrage rapide
@@ -40,7 +40,7 @@ Activez les mises à jour automatiques pour recevoir les correctifs quand Google
 /neoswitch:login
 ```
 
-La commande affiche l'avertissement sur les conditions de Google, installe la [CLI officielle Antigravity (`agy`)](https://antigravity.google/download) dans `~/.local/bin` (~230 Mo) si elle manque, ouvre la connexion Google dans votre navigateur et active cette session. Elle affiche aussi un lien pour les machines distantes/SSH : ouvrez-le sur n'importe quel appareil, connectez-vous et collez le code dans la boîte de dialogue de Claude Code 2.1.326+ (ou lancez `/neoswitch:login <code>` sur les versions plus anciennes, WSL ou l'application de bureau en SSH). Relancez `/neoswitch:login` pour changer de compte Google, ou `/neoswitch:login cancel` pour garder le compte actuel. Vous préférez une clé API ou Vertex AI ? Voir [docs/cli.md](../docs/cli.md#gemini-api-key) (en anglais).
+La commande affiche l'avertissement sur les conditions de Google, installe la [CLI officielle Antigravity (`agy`)](https://antigravity.google/download) dans `~/.local/bin` (~230 Mo) si elle manque sous macOS et Linux (sous Windows, elle indique la page de téléchargement de Google), ouvre la connexion Google dans votre navigateur et active cette session. Elle affiche aussi un lien pour les machines distantes/SSH : ouvrez-le sur n'importe quel appareil, connectez-vous et collez le code dans la boîte de dialogue de Claude Code 2.1.326+ (ou lancez `/neoswitch:login <code>` sur les versions plus anciennes, WSL ou l'application de bureau en SSH). Relancez `/neoswitch:login` pour changer de compte Google, ou `/neoswitch:login cancel` pour garder le compte actuel. Vous préférez une clé API ou Vertex AI ? Voir [docs/cli.md](../docs/cli.md#gemini-api-key) (en anglais).
 
 > [!WARNING]
 > Les [Conditions d'utilisation de Google Antigravity](https://antigravity.google/terms) (section 6) autorisent l'exécution d'`agy` non modifié via ACP dans une interface tierce ou en tant que sous-agent, mais interdisent de détourner le harness Antigravity en proxy de modèle brut (raw model proxy) pour une boucle d'agent externe — ce que fait NeoSwitch pour acheminer Claude Code. Une infraction peut entraîner la suspension de votre accès à Antigravity (avec une procédure de recours ; Google indique que cela n'affecte pas votre compte Google global). `/neoswitch:login` répète cet avertissement à chaque fois. Ne vous connectez pas si vous n'acceptez pas ce risque, ou utilisez plutôt une clé API Gemini ou Vertex AI.
@@ -62,7 +62,7 @@ La commande affiche l'avertissement sur les conditions de Google, installe la [C
 | **Portée** | **Une session à la fois** (`/neoswitch:on`, `/neoswitch:off`) ; les autres fenêtres restent sur Claude | Bascule globale de fournisseur ou routeur local partagé | `~/.claude/settings.json` global ou variables d'environnement |
 | **Fonctions Claude Code** | **Préservées** — sans `ANTHROPIC_AUTH_TOKEN`, les connecteurs `claude.ai`, `WebSearch`, le mode auto, le quota en direct et les commandes natives continuent de fonctionner | Gérées via une configuration externe ou un routeur | Définit `ANTHROPIC_AUTH_TOKEN`, ce qui désactive les connecteurs `claude.ai` |
 | **Connexion Google** | Passe par l'outil officiel `agy` — **ne lit, ne stocke et ne rejoue jamais vos jetons OAuth**, et bloque les outils internes d'`agy` | Principalement clés API et relais tiers (sans intégration `agy`) | Stocke ou lit les jetons OAuth locaux pour appeler directement des endpoints privés |
-| **Idéal pour** | Garder votre Claude Code habituel et basculer certaines sessions vers Gemini 4 Neon | Gérer plusieurs CLI, clés API, relais et MCP au même endroit | Rotation multi-comptes, Windows ou utilisation de modèles Claude via Antigravity |
+| **Idéal pour** | Garder votre Claude Code habituel et basculer certaines sessions vers Gemini 4 Neon | Gérer plusieurs CLI, clés API, relais et MCP au même endroit | Rotation multi-comptes ou utilisation de modèles Claude via Antigravity |
 
 ## Bon à savoir
 
@@ -71,7 +71,7 @@ La commande affiche l'avertissement sur les conditions de Google, installe la [C
 - **Première exécution après installation ou mise à jour :** La première commande NeoSwitch après une installation ou une mise à jour peut prendre jusqu'à une minute, le temps de compiler ou télécharger le binaire vérifié.
 - **Mode auto :** Fonctionne immédiatement avec le classificateur de sécurité fail-closed de NeoSwitch (`gemini-4-hydrogen` sur Antigravity, zéro usage Claude, sans redémarrage). Définissez `NEOSWITCH_SAFEGUARD=off` pour le désactiver, ou lancez Claude Code avec `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude` pour faire vérifier les actions avec votre connexion Claude (consomme un peu d'usage Claude, avec repli sur Gemini si Claude ne répond pas).
 - **Note quotidienne :** Une fois NeoSwitch configuré, une nouvelle session qui ne l'utilise pas s'ouvre au plus une fois par jour et par projet avec une note d'une ligne pour `/neoswitch:on` (ignorée dans les projets où vous avez lancé `/neoswitch:off` ; `NEOSWITCH_NO_HINT=1` la désactive).
-- **Mises à jour automatiques :** Quand une nouvelle version sort, la note de session et `/neoswitch:status` le signalent. Avec auto-update activé, les fenêtres Claude Code déjà ouvertes basculent automatiquement sur le démon mis à jour dès le démarrage d'une nouvelle session.
+- **Mises à jour automatiques :** Quand une nouvelle version sort, la note de session et `/neoswitch:status` le signalent. Avec auto-update activé, sous macOS et Linux les fenêtres Claude Code déjà ouvertes basculent automatiquement sur le démon mis à jour dès le démarrage d'une nouvelle session ; sous Windows, fermez toutes les fenêtres NeoSwitch et rouvrez-les après la mise à jour.
 
 ## En cas de problème
 
@@ -81,9 +81,9 @@ La commande affiche l'avertissement sur les conditions de Google, installe la [C
 | Ce que vous voyez | Que faire |
 |---|---|
 | La note de session dit que NeoSwitch n'est pas encore configuré | Exécutez `/neoswitch:login`. Votre prochain message utilise Gemini 4 Neon. |
-| Un message dit que `agy` n'est pas installé | `/neoswitch:login` n'a pas pu l'installer lui-même. Exécutez `curl -fsSL https://antigravity.google/cli/install.sh \| bash` dans un terminal ou installez-le depuis la [page de téléchargement de Google](https://antigravity.google/download), puis exécutez de nouveau `/neoswitch:login`. |
+| Un message dit que `agy` n'est pas installé | `/neoswitch:login` n'a pas pu l'installer lui-même. Sous macOS et Linux, exécutez `curl -fsSL https://antigravity.google/cli/install.sh \| bash` dans un terminal ; sous Windows, installez-le depuis la [page de téléchargement de Google](https://antigravity.google/download). Puis exécutez de nouveau `/neoswitch:login`. |
 | Chaque message échoue avec une erreur de connexion, ou la note de session indique que cette session ne peut pas répondre | Lancez `/neoswitch:off` : avec Claude Code 2.1.326+, cette session revient localement à Claude sans appel de modèle. Si le démon lui-même ne tourne pas ou si les messages échouent encore, tapez `/exit` et relancez `claude` : une nouvelle session utilise Claude, et `/neoswitch:status` vous indique quoi corriger. |
-| La note dit que d'autres fenêtres de Claude Code partagent encore la configuration précédente | Lancez `/neoswitch:on` dans cette session : les fenêtres ouvertes passent automatiquement à la version actuelle. |
+| La note dit que d'autres fenêtres de Claude Code partagent encore la configuration précédente | Lancez `/neoswitch:on` dans cette session : sous macOS et Linux, les fenêtres ouvertes passent automatiquement à la version actuelle ; sous Windows, fermez toutes les fenêtres NeoSwitch et rouvrez-les. |
 | Un avertissement indique que les connecteurs `claude.ai` sont désactivés parce qu'une autre source d'authentification est définie | NeoSwitch ne le provoque plus ; une version antérieure le faisait. Mettez le plugin à jour (voir plus bas). S'il persiste, un autre outil définit `ANTHROPIC_AUTH_TOKEN` ou `ANTHROPIC_API_KEY` pour Claude Code. |
 | La note dit qu'un autre programme a pris le port utilisé par NeoSwitch | NeoSwitch s'est déjà déplacé sur un port libre et a remis le projet sur Claude pour la prochaine session. Ouvrez une nouvelle session (qui utilise Claude) et lancez `/neoswitch:on` pour utiliser Gemini. |
 | La note dit que NeoSwitch n'a pas pu télécharger son programme | Vérifiez votre connexion internet et relancez Claude Code. Si NeoSwitch a déjà fonctionné sur cet ordinateur, il continue d'utiliser la version en cache jusqu'à ce que le téléchargement réussisse. |
@@ -98,7 +98,7 @@ La commande affiche l'avertissement sur les conditions de Google, installe la [C
 
 - `/neoswitch:off` ramène cette session à Claude dès son message suivant, avec votre propre connexion Claude. `/neoswitch:on` la rebascule sur Gemini 4 Neon sans rien reconfigurer. Fermer une session met fin à sa bascule : chaque nouvelle session démarre sur Claude.
 
-Pour mettre à jour à la main, exécutez ceci dans un terminal, puis ouvrez une nouvelle session Claude Code (les fenêtres déjà ouvertes passent automatiquement à la nouvelle version) :
+Pour mettre à jour à la main, exécutez ceci dans un terminal, puis ouvrez une nouvelle session Claude Code (sous macOS et Linux, les fenêtres déjà ouvertes passent automatiquement à la nouvelle version ; sous Windows, fermez d'abord toutes les fenêtres NeoSwitch et rouvrez-les après la mise à jour) :
 
 ```bash
 claude plugin marketplace update neoswitch
@@ -121,8 +121,8 @@ claude plugin marketplace remove neoswitch
 
 | Quoi | Où |
 |---|---|
-| Le programme NeoSwitch que le plugin télécharge ou compile | `$XDG_CACHE_HOME/neoswitch/`, ou `~/.cache/neoswitch/` si `XDG_CACHE_HOME` n'est pas défini |
-| État, bundle TLS, espace `agy` isolé et `daemon.log` | `NEOSWITCH_STATE_DIR` s'il est défini ; sinon `~/Library/Application Support/neoswitch/` sous macOS et `$XDG_CONFIG_HOME/neoswitch/` ou `~/.config/neoswitch/` sous Linux |
+| Le programme NeoSwitch que le plugin télécharge ou compile | `$XDG_CACHE_HOME/neoswitch/`, ou `~/.cache/neoswitch/` si `XDG_CACHE_HOME` n'est pas défini (sous Windows, Git Bash utilise son répertoire personnel, normalement `C:/Users/<you>/.cache/neoswitch/`) |
+| État, bundle TLS, espace `agy` isolé et `daemon.log` | `NEOSWITCH_STATE_DIR` s'il est défini ; sinon `~/Library/Application Support/neoswitch/` sous macOS, `$XDG_CONFIG_HOME/neoswitch/` ou `~/.config/neoswitch/` sous Linux, et `%APPDATA%\neoswitch\` sous Windows |
 
 La connexion Google est conservée par `agy`, pas par NeoSwitch, et reste en place ; `agy` lui-même aussi, même si `/neoswitch:login` l'a installé.
 

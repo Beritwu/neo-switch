@@ -8,7 +8,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 
 [![三步设置 NeoSwitch](../docs/media/neoswitch-demo.gif)](../docs/media/neoswitch-demo.mp4)
 
-按单个会话切换——同一个项目里的其他窗口继续使用 Claude。插件支持 macOS 和 Linux，暂不支持 Windows。
+按单个会话切换——同一个项目里的其他窗口继续使用 Claude。插件支持 macOS 和 Linux，也支持装有 Git for Windows（Git Bash）和 Claude Code 2.1.326 或更高版本的 Windows 11 x64；要求、已知限制与升级/回滚说明见 [docs/windows.md](../docs/windows.md)。
 
 ## 核心亮点
 
@@ -17,7 +17,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 - **原生秒出命令与实时配额。** 在 Claude Code 2.1.326 及以上版本上，`/neoswitch:login`、`/neoswitch:on`、`/neoswitch:off` 和 `/neoswitch:status` 直接本地应答，不消耗模型回合；输入框下方常驻当前回答模型的提示行；`/neoswitch:status` 零消耗展示 5 小时与每周 Antigravity 配额进度条及重置时间（`-v` 可看全部配额组和剩余 credits）。
 - **专为真实长会话打磨。** ACP 会话复用与分块重放绕开 `agy` 的 192 KB 截断；瘦身自定义 agent 将 `agy` 的提示开销从约 14k token 压到 1k 以下；SSE 保活 ping 保护多分钟 workflow 轮次；支持并行工具调用与 JSON 转义自动修复；提示建议与会话标题自动分流到 `gemini-4-hydrogen`（按序回退 `gemini-4-carbon` / `gemini-3.8-flash`），节省 Gemini 4 Neon 配额。
 - **本地、隔离、可逆。** 流量仅走本机 TLS，CA 私钥签发后即丢弃；NeoSwitch 从不读取、保存或重放 Google OAuth 令牌；`agy` 运行在独立工作目录中，其自带文件与终端工具被瘦身 agent 与逐回合对账的 `PreToolUse` hook 双重封锁；关闭时自动还原你原有的 `NODE_EXTRA_CA_CERTS` 和 `ANTHROPIC_CUSTOM_HEADERS`。
-- **支持 SSH 与无缝更新。** `/neoswitch:login` 同时提供浏览器登录和远程 SSH 粘贴码流程；插件更新时新 daemon 自动接管端口，无需关闭已开窗口；构建或下载失败时自动回退已缓存版本，确保 `/neoswitch:off` 始终可用。
+- **支持 SSH 与无缝更新。** `/neoswitch:login` 同时提供浏览器登录和远程 SSH 粘贴码流程；在 macOS 和 Linux 上插件更新时新 daemon 自动接管端口，无需关闭已开窗口（Windows 上需先关闭所有 NeoSwitch 窗口，更新后再重新打开）；构建或下载失败时自动回退已缓存版本，确保 `/neoswitch:off` 始终可用。
 - **多后端支持。** 默认通过官方 `agy` 使用 Google 账号，也支持 `GEMINI_API_KEY`、Vertex AI 以及实验性的 OpenAI Responses 后端。
 
 ## 快速上手
@@ -40,7 +40,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 /neoswitch:login
 ```
 
-它会先显示 Google 的条款警告，若本机尚未安装 Google 官方 [Antigravity 命令行工具（`agy`）](https://antigravity.google/download) 则自动装到 `~/.local/bin`（约 230 MB），然后在浏览器中打开 Google 登录，并为当前会话开启 NeoSwitch。命令也会输出一个链接供远程/SSH 机器使用：在任意设备打开登录，并在 Claude Code 2.1.326+ 的弹窗中粘贴授权码（旧版本、WSL 或通过 SSH 连接的桌面版则运行 `/neoswitch:login <code>`）。再次运行 `/neoswitch:login` 可切换 Google 账号，运行 `/neoswitch:login cancel` 保留当前账号。想改用 API key 或 Vertex AI？见 [docs/cli.md](../docs/cli.md#gemini-api-key)（英文）。
+它会先显示 Google 的条款警告，在 macOS 和 Linux 上若本机尚未安装 Google 官方 [Antigravity 命令行工具（`agy`）](https://antigravity.google/download) 则自动装到 `~/.local/bin`（约 230 MB）（Windows 上则改为给出 Google 下载页地址），然后在浏览器中打开 Google 登录，并为当前会话开启 NeoSwitch。命令也会输出一个链接供远程/SSH 机器使用：在任意设备打开登录，并在 Claude Code 2.1.326+ 的弹窗中粘贴授权码（旧版本、WSL 或通过 SSH 连接的桌面版则运行 `/neoswitch:login <code>`）。再次运行 `/neoswitch:login` 可切换 Google 账号，运行 `/neoswitch:login cancel` 保留当前账号。想改用 API key 或 Vertex AI？见 [docs/cli.md](../docs/cli.md#gemini-api-key)（英文）。
 
 > [!WARNING]
 > [Google Antigravity 服务条款](https://antigravity.google/terms)（第 6 条）允许通过 ACP 在第三方界面中或作为子代理运行未修改的 `agy`，但禁止将 Antigravity harness 用作外部 agent 循环的原始模型代理（raw model proxy）——这正是 NeoSwitch 路由 Claude Code 的方式。违规可能导致暂停你的 Antigravity 访问权限（提供申诉途径；Google 声明不会影响你的主 Google 账号）。`/neoswitch:login` 每次都会重复这条警告。不接受这个风险，就不要登录，或改用 Gemini API key 或 Vertex AI。
@@ -62,7 +62,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 | **切换粒度** | **按单个会话热切**（`/neoswitch:on`、`/neoswitch:off`），其他窗口照常使用 Claude | 全局切换供应商或统一本地路由 | 修改全局 `~/.claude/settings.json` 或环境变量 |
 | **原生功能保留** | **完整保留**——不写入 `ANTHROPIC_AUTH_TOKEN`，`claude.ai` 连接器、`WebSearch`、Auto Mode、实时配额与原生 mod 命令照常可用 | 由外部配置或路由器接管 | 写入 `ANTHROPIC_AUTH_TOKEN`，会导致 `claude.ai` 连接器被禁用 |
 | **Google 登录与凭证** | 通过官方 `agy` 使用 Google 账号，**不读取、不保存、不重放 OAuth 令牌**，并屏蔽 `agy` 自带工具 | 以 API Key 与第三方中转为主（不内置 `agy` 接入） | 代理自行保存或读取本地 OAuth 令牌，直连私有接口 |
-| **最适合谁** | 主力使用官方 Claude Code，希望随时在单个会话里切到 Gemini 4 Neon | 在一个界面集中管理多款 CLI、API Key、中转与 MCP | 需要多账号轮询、Windows 支持，或通过 Antigravity 使用 Claude 模型 |
+| **最适合谁** | 主力使用官方 Claude Code，希望随时在单个会话里切到 Gemini 4 Neon | 在一个界面集中管理多款 CLI、API Key、中转与 MCP | 需要多账号轮询，或通过 Antigravity 使用 Claude 模型 |
 
 ## 使用须知
 
@@ -71,7 +71,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 - **安装或更新后的首次运行：** 安装或更新后的第一条 NeoSwitch 命令可能需要等待约一分钟，用于编译或下载并校验发布版二进制文件。
 - **Auto Mode：** 开箱即用，由 NeoSwitch 内置的 fail-closed 安全分类器负责判定（Antigravity 下使用 `gemini-4-hydrogen`，零 Claude 用量、无需重启）。设置 `NEOSWITCH_SAFEGUARD=off` 可关闭它；如需改由 Claude 用你的 Claude 登录检查操作，可用 `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude` 启动（消耗少量 Claude 用量，Claude 无应答时回退到 Gemini）。
 - **每日一次提示：** 设置好 NeoSwitch 后，未开启它的新会话每个项目每天最多显示一行 `/neoswitch:on` 提示（运行过 `/neoswitch:off` 的项目不再显示；设置 `NEOSWITCH_NO_HINT=1` 可关闭）。
-- **自动更新：** 有新版本时，会话提示和 `/neoswitch:status` 会告知。开启自动更新后，一旦有新的 Claude Code 会话启动，已打开的窗口也会自动平滑切换到新版 daemon。
+- **自动更新：** 有新版本时，会话提示和 `/neoswitch:status` 会告知。开启自动更新后，在 macOS 和 Linux 上一旦有新的 Claude Code 会话启动，已打开的窗口也会自动平滑切换到新版 daemon；在 Windows 上需关闭所有 NeoSwitch 窗口，更新后重新打开。
 
 ## 出了问题怎么办
 
@@ -81,9 +81,9 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 | 你看到的情况 | 怎么做 |
 |---|---|
 | 会话开头的提示说 NeoSwitch 还没设置好 | 运行 `/neoswitch:login`。下一条消息就会用 Gemini 4 Neon。 |
-| 提示说没有安装 `agy` | `/neoswitch:login` 没能自动装上它。在终端里运行 `curl -fsSL https://antigravity.google/cli/install.sh \| bash`，或从 [Google 的下载页](https://antigravity.google/download)安装，再运行一次 `/neoswitch:login`。 |
+| 提示说没有安装 `agy` | `/neoswitch:login` 没能自动装上它。macOS 和 Linux 上请在终端运行 `curl -fsSL https://antigravity.google/cli/install.sh \| bash`；Windows 上请从 [Google 的下载页](https://antigravity.google/download)安装，然后再运行一次 `/neoswitch:login`。 |
 | 每条消息都报连接错误，或者会话开头的提示说本会话无法回答 | 运行 `/neoswitch:off`：在 Claude Code 2.1.326+ 上它会直接在本地切回 Claude，无需模型调用。如果 daemon 本身未运行或消息仍然失败，输入 `/exit` 并重新运行 `claude`：新会话会使用 Claude，运行 `/neoswitch:status` 可查看需要修复什么。 |
-| 提示说其他 Claude Code 窗口还在共用之前的设置 | 在当前会话里运行 `/neoswitch:on`，已打开的窗口会自动切换到当前版本。 |
+| 提示说其他 Claude Code 窗口还在共用之前的设置 | 在当前会话里运行 `/neoswitch:on`：macOS 和 Linux 上已打开的窗口会自动切换到当前版本；Windows 上请关闭所有 NeoSwitch 窗口后重新打开。 |
 | 提示说 `claude.ai` 连接器已停用，因为设置了另一个认证来源 | 现在的 NeoSwitch 不会再导致这个提示，是旧版本造成的。请更新插件（见下文）。如果仍然出现，说明有别的工具给 Claude Code 设置了 `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`。 |
 | 提示说有别的程序占用了 NeoSwitch 使用的端口 | NeoSwitch 已经自动迁移到空闲端口，并让该项目的下一次会话回到 Claude。直接开一个新会话（使用 Claude），需要时运行 `/neoswitch:on` 切回 Gemini。 |
 | 提示说 NeoSwitch 下载不了它的程序 | 检查网络连接，然后重新启动 Claude Code。如果这台电脑之前运行过 NeoSwitch，它会继续使用之前缓存的版本，直到下载成功。 |
@@ -98,7 +98,7 @@ NeoSwitch 让你把单个 Claude Code 会话切换到 Google 的 Gemini 4 Neon�
 
 - `/neoswitch:off` 让这个会话从下一条消息起回到 Claude，用你自己的 Claude 登录。`/neoswitch:on` 再把它切回 Gemini 4 Neon，不用重新设置。关闭会话也就结束了它的切换：每个新会话都从 Claude 开始。
 
-手动更新：在终端里运行下面两条命令，然后开一个新的 Claude Code 会话（已经开着的窗口会自动换到新版）：
+手动更新：在终端里运行下面两条命令，然后开一个新的 Claude Code 会话（在 macOS 和 Linux 上已经开着的窗口会自动换到新版；在 Windows 上请先关闭所有 NeoSwitch 窗口，更新后再重新打开）：
 
 ```bash
 claude plugin marketplace update neoswitch
@@ -121,8 +121,8 @@ claude plugin marketplace remove neoswitch
 
 | 内容 | 位置 |
 |---|---|
-| 插件下载或编译出的 NeoSwitch 程序 | `$XDG_CACHE_HOME/neoswitch/`；未设置 `XDG_CACHE_HOME` 时为 `~/.cache/neoswitch/` |
-| 运行状态、TLS 证书包、隔离 `agy` 工作目录与 `daemon.log` | 设置了 `NEOSWITCH_STATE_DIR` 时就是它；否则 macOS 上是 `~/Library/Application Support/neoswitch/`，Linux 上是 `$XDG_CONFIG_HOME/neoswitch/` 或 `~/.config/neoswitch/` |
+| 插件下载或编译出的 NeoSwitch 程序 | `$XDG_CACHE_HOME/neoswitch/`；未设置 `XDG_CACHE_HOME` 时为 `~/.cache/neoswitch/`（Windows 上 Git Bash 使用其主目录，通常是 `C:/Users/<you>/.cache/neoswitch/`） |
+| 运行状态、TLS 证书包、隔离 `agy` 工作目录与 `daemon.log` | 设置了 `NEOSWITCH_STATE_DIR` 时就是它；否则 macOS 上是 `~/Library/Application Support/neoswitch/`，Linux 上是 `$XDG_CONFIG_HOME/neoswitch/` 或 `~/.config/neoswitch/`，Windows 上是 `%APPDATA%\neoswitch\` |
 
 Google 登录信息由 `agy` 保存，不归 NeoSwitch 管，卸载后仍然保留；`agy` 本身也一样，包括 `/neoswitch:login` 帮你装的那份。
 
