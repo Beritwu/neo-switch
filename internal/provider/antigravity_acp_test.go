@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -903,6 +904,9 @@ func TestACPMissingCLIIsReportedWithoutExecDetails(t *testing.T) {
 
 // Google's installer puts agy in ~/.local/bin and adds it to shell profiles only, so a Claude Code started before the install must still find it.
 func TestFindAntigravityCLIFallsBackToInstallerLocation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Google's agy installer and its ~/.local/bin target are macOS and Linux only; Windows uses PATH or ANTIGRAVITY_CLI_PATH")
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", t.TempDir())

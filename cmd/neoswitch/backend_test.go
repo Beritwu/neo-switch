@@ -327,6 +327,14 @@ func TestAttachNotice(t *testing.T) {
 	released := version
 	version = "v0.4.5"
 	t.Cleanup(func() { version = released })
+	moveOld := "Run /neoswitch:on here to move every open window to NeoSwitch v0.4.5; a reply still in progress in another window stops."
+	moveHandover := "Run /neoswitch:on here to move every open window to NeoSwitch v0.4.5."
+	moveModel := "Run /neoswitch:on here to move every open window to Gemini 4 Neon"
+	if !daemon.HandoverSupported() {
+		moveOld = closeWindowsHint("NeoSwitch v0.4.5")
+		moveHandover = closeWindowsHint("NeoSwitch v0.4.5")
+		moveModel = closeWindowsHint("Gemini 4 Neon")
+	}
 	for _, tc := range []struct {
 		name    string
 		notice  string
@@ -338,8 +346,8 @@ func TestAttachNotice(t *testing.T) {
 		{"success names the model", "", agy, daemon.Info{Backend: agy, Version: version}, true, "this session uses Gemini 4 Neon through your Google account (Antigravity sign-in). Ignore the Claude model name in the header. The first reply can take a while."},
 		{"api key", "", "Gemini Developer API", daemon.Info{Backend: "Gemini Developer API", Version: version}, true, "through a Gemini API key"},
 		{"earlier backend", "", "Gemini Developer API", daemon.Info{Backend: agy, Version: version}, true, "still share the earlier setup (your Google account (Antigravity sign-in))"},
-		{"earlier version", "", agy, daemon.Info{Backend: agy, Version: "v0.0.1"}, true, "still use v0.0.1 of NeoSwitch, so this session does too. Run /neoswitch:on here to move every open window to NeoSwitch v0.4.5; a reply still in progress in another window stops."},
-		{"earlier version that hands over", "", agy, daemon.Info{Backend: agy, Version: "v0.4.4", Handover: daemon.HandoverProtocol}, true, "Run /neoswitch:on here to move every open window to NeoSwitch v0.4.5."},
+		{"earlier version", "", agy, daemon.Info{Backend: agy, Version: "v0.0.1"}, true, "still use v0.0.1 of NeoSwitch, so this session does too. " + moveOld},
+		{"earlier version that hands over", "", agy, daemon.Info{Backend: agy, Version: "v0.4.4", Handover: daemon.HandoverProtocol}, true, moveHandover},
 		{"later version", "", agy, daemon.Info{Backend: agy, Version: "v0.9.0"}, true, "this session uses Gemini 4 Neon through"},
 		// /neoswitch:on does not replace a later release, so offering it would only repeat this note.
 		{"later version with another model", "", agy, daemon.Info{Backend: agy, Version: "v0.9.0", Model: "gemini-3.8-flash", Handover: daemon.HandoverProtocol}, true, "To use Gemini 4 Neon, close every Claude Code window of a project that uses NeoSwitch"},
@@ -347,7 +355,7 @@ func TestAttachNotice(t *testing.T) {
 		{"gateway notice only", "NeoSwitch: gateway.", agy, daemon.Info{Backend: agy, Version: version}, true, "NeoSwitch: gateway."},
 		{"tracked project", "", agy, daemon.Info{Backend: agy, Version: version}, true, "/neoswitch:off continues this session on Claude."},
 		{"same model", "", agy, daemon.Info{Backend: agy, Version: version, Model: provider.DefaultModel}, true, "this session uses Gemini 4 Neon through"},
-		{"earlier model", "", agy, daemon.Info{Backend: agy, Version: version, Model: "gemini-3.8-flash"}, true, "other Claude Code windows started NeoSwitch with gemini-3.8-flash, so this session uses it too. Run /neoswitch:on here to move every open window to Gemini 4 Neon"},
+		{"earlier model", "", agy, daemon.Info{Backend: agy, Version: version, Model: "gemini-3.8-flash"}, true, "other Claude Code windows started NeoSwitch with gemini-3.8-flash, so this session uses it too. " + moveModel},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := attachNotice(tc.notice, provider.DefaultModel, tc.label, tc.info, tc.running, tc.name == "tracked project")

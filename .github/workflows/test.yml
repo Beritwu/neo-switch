@@ -19,6 +19,90 @@ jobs:
       - run: go test -race ./...
       - run: go vet ./...
 
+  # Native Windows coverage: process liveness and PID reuse, plugin release download and verification, hooks, and the command mod. Existing Linux jobs above are unchanged.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Git Bash for the Windows plugin
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles}\Git\bin\bash.exe",
+            "${env:ProgramFiles}\Git\usr\bin\bash.exe",
+            "${env:ProgramFiles(x86)}\Git\bin\bash.exe",
+            "$env:LOCALAPPDATA\Programs\Git\bin\bash.exe"
+          )
+          $bash = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $bash) { throw "Git for Windows (Git Bash) was not found on this runner; the Windows plugin requires it." }
+          & $bash --version
+          "NEOSWITCH_TEST_BASH=$bash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CLAUDE_CODE_GIT_BASH_PATH=$bash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Vet
+        run: go vet ./...
+      - name: Run Go tests natively
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "windows-go-test.jsonl"
+          go test -json -count=1 ./... 2>&1 | Tee-Object -FilePath $log
+          $goStatus = $LASTEXITCODE
+          & ./.github/scripts/windows-test-summary.ps1 -Log $log -SummaryPath $env:GITHUB_STEP_SUMMARY
+          $summaryStatus = $LASTEXITCODE
+          if ($goStatus -ne 0) { exit $goStatus }
+          exit $summaryStatus
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.329
+      - run: claude --version
+      - name: Validate plugin manifest and mod
+        run: claude plugin validate .
+      - name: Generate plugin API types
+        shell: pwsh
+        run: |
+          $root = & npm root -g
+          $claude = Join-Path $root "@anthropic-ai\claude-code\bin\claude.exe"
+          if (-not (Test-Path -LiteralPath $claude)) { $claude = (Get-Command claude).Source }
+          $work = Join-Path $env:RUNNER_TEMP "neoswitch-types"
+          New-Item -ItemType Directory -Force -Path (Join-Path $work "config"), (Join-Path $work "home"), (Join-Path $work "tmp") | Out-Null
+          # Type generation only runs after workspace trust is accepted. This isolated config trusts only the checked-out project and carries no credentials.
+          $project = (Get-Location).Path.Replace("\", "/")
+          $config = @{ projects = @{ $project = @{ hasTrustDialogAccepted = $true; hasCompletedProjectOnboarding = $true } } } | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path $work "config\.claude.json"), $config, (New-Object System.Text.UTF8Encoding($false)))
+          $env:CLAUDE_CONFIG_DIR = Join-Path $work "config"
+          $env:USERPROFILE = Join-Path $work "home"
+          $env:HOME = Join-Path $work "home"
+          $env:APPDATA = Join-Path $work "home\AppData\Roaming"
+          $env:LOCALAPPDATA = Join-Path $work "home\AppData\Local"
+          $env:TEMP = Join-Path $work "tmp"
+          $env:TMP = Join-Path $work "tmp"
+          $env:NEOSWITCH_STATE_DIR = Join-Path $work "state"
+          $env:NEOSWITCH_NO_UPDATE_CHECK = "1"
+          $env:NEOSWITCH_NO_HINT = "1"
+          $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+          $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:9"
+          $env:ANTHROPIC_AUTH_TOKEN = "typecheck-no-credentials"
+          $proc = Start-Process -FilePath $claude -ArgumentList "--plugin-dir", ".", "--debug-file", (Join-Path $work "claude-debug.txt") -WorkingDirectory (Get-Location).Path -WindowStyle Hidden -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not (Test-Path -LiteralPath "tsconfig.json") -or -not (Test-Path -LiteralPath ".claude-plugin\types\tsconfig.json")) {
+              if ($proc.HasExited) { throw "Claude Code exited with code $($proc.ExitCode) before writing plugin API types; see $(Join-Path $work 'claude-debug.txt')" }
+              if ((Get-Date) -gt $deadline) { throw "Timed out waiting for Claude Code to write plugin API types" }
+              Start-Sleep -Milliseconds 250
+            }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+            $proc.WaitForExit(5000) | Out-Null
+          }
+          if (-not (Test-Path -LiteralPath "tsconfig.json") -or -not (Test-Path -LiteralPath ".claude-plugin\types\tsconfig.json")) { throw "Plugin type files were not written" }
+      - name: Type-check plugin mod
+        run: npx --yes --package typescript tsc --noEmit -p .
+
   # Runs the real Claude Code CLI through NeoSwitch against a scripted Gemini server (see e2e/). No model or credentials are involved.
   e2e:
     runs-on: ubuntu-latest

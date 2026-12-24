@@ -37,17 +37,17 @@ With the OAuth route, the daemon starts the official `agy acp` subprocess. NeoSw
 
 `/neoswitch:login` saves Antigravity OAuth as the backend, so a Gemini key exported for other tools does not take over. Without a saved choice, NeoSwitch uses Gemini credentials from the environment when present, and Antigravity OAuth when `agy` is installed. `NEOSWITCH_BACKEND=antigravity|gemini|openai|auto` overrides all of these, and `neoswitch status -v` shows the backend in use and why.
 
-The plugin runs the binary through `plugin/neoswitch.sh`. With Go installed, it builds the binary from the plugin's own source on first use. Without Go, it downloads the release binary named by the repository's `VERSION` file for macOS or Linux (amd64 or arm64) and verifies its SHA-256 checksum before running it; when the build or the download fails, for example offline right after an update, it runs the latest NeoSwitch in its cache, so `/neoswitch:off` keeps working; with none cached, `/neoswitch:off` names the settings entries to delete by hand. Between releases the binary can be older than the plugin source.
+The plugin runs the binary through `plugin/neoswitch.sh`. With Go installed, it builds the binary from the plugin's own source on first use. Without Go, it downloads the release binary named by the repository's `VERSION` file for macOS or Linux (amd64 or arm64) or Windows (amd64), and verifies its SHA-256 checksum before running it; on Windows this needs Git for Windows' Git Bash, `curl`, and `sha256sum`, `shasum` or `certutil`, and a missing dependency or refused checksum names the fix while leaving an earlier cached version usable. Downloads and builds land in private temporary paths and are moved into the cache only after verification, so two windows starting at once cannot execute a half-written file. On Windows the cache name ends in `.exe`. When the build or the download fails, for example offline right after an update, it runs the latest NeoSwitch in its cache, so `/neoswitch:off` keeps working; with none cached, `/neoswitch:off` names the settings entries to delete by hand. Between releases the binary can be older than the plugin source.
 
 Claude Code does not auto-update third-party marketplaces unless the user turns it on, so the plugin checks for updates itself. At most every 6 hours, the SessionStart hook reads `main`'s `VERSION` from GitHub in a background process (it always names the release the marketplace pins), without delaying the session. When it is newer than the running version, the session note and `/neoswitch:status` say so and give the update commands. `NEOSWITCH_NO_UPDATE_CHECK=1` or Claude Code's `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` turns the check off. The standalone CLI does not check.
 
 In a new session that does not use NeoSwitch, the SessionStart hook offers `/neoswitch:on`, at most once a day per project, using the shell alone. It does so only when the last check of the route by `/neoswitch:on` or `/neoswitch:login` passed (the `ready` file in the state folder), never in a project where `/neoswitch:off` ran (the `declined` file), never on resume, `/clear` or compaction, and never with `NEOSWITCH_NO_HINT` set.
 
-The plugin is not supported on Windows: the daemon's check for open Claude Code sessions does not work there, so it would stop shortly after starting.
+Windows x64 is supported natively through Git for Windows (Git Bash): the hooks select bash and pass the native Claude Code process id (`CLAUDE_PID`, falling back to `/proc/<pid>/winpid`), the daemon tracks process creation time so a reused PID cannot inherit a live window's session, and `/neoswitch:*` commands run the plugin script through Git Bash. Windows requires Git for Windows and Claude Code 2.1.326 or later for native commands. Daemon handover is disabled on Windows, so updates and rollbacks take effect after every NeoSwitch window is closed and reopened; active windows keep the version they started with. See [windows.md](windows.md) for the support matrix, verification status, known limitations and rollback steps.
 
 ## Standalone CLI
 
-Each tagged version publishes binaries for macOS (Apple Silicon and Intel), Linux (amd64 and arm64) and Windows (amd64), with SHA-256 checksums, on the [Releases](https://github.com/yldm-ai/neo-switch/releases) page. The Windows build is compiled but not yet tested. You can also build from source:
+Each tagged version publishes binaries for macOS (Apple Silicon and Intel), Linux (amd64 and arm64) and Windows (amd64), with SHA-256 checksums, on the [Releases](https://github.com/yldm-ai/neo-switch/releases) page. Windows x64 is verified with Git for Windows as described in [windows.md](windows.md); Windows ARM64 has no verified release asset. You can also build from source:
 
 ```bash
 go build -o neoswitch ./cmd/neoswitch
@@ -133,6 +133,8 @@ Download a newer binary from the [Releases](https://github.com/yldm-ai/neo-switc
 go install github.com/yldm-ai/neo-switch/cmd/neoswitch@latest
 ```
 
+On Windows, close every Claude Code window that uses NeoSwitch before starting the new version; the new version cannot hand the running daemon over in place there. See [Upgrade and rollback](windows.md#upgrade-and-rollback) for the plugin steps and rollback guidance.
+
 Run `neoswitch off` in each project you enabled before removing NeoSwitch. To remove a binary installed with `go install`, delete `neoswitch` from `$(go env GOBIN)`, or from `$(go env GOPATH)/bin` when `GOBIN` is unset. The state directory is listed in the README.
 
 ## Environment variables
@@ -142,7 +144,7 @@ Run `neoswitch off` in each project you enabled before removing NeoSwitch. To re
 | `NEOSWITCH_BACKEND` | `antigravity`, `gemini`, `openai` or `auto`; overrides the saved choice |
 | `NEOSWITCH_NO_HINT=1` | Plugin only: turn off the once-a-day `/neoswitch:on` note in sessions that do not use NeoSwitch |
 | `NEOSWITCH_NO_UPDATE_CHECK=1` | Plugin only: do not check GitHub for a newer NeoSwitch |
-| `NEOSWITCH_STATE_DIR` | State directory (default: `~/Library/Application Support/neoswitch/` on macOS, `$XDG_CONFIG_HOME/neoswitch/` or `~/.config/neoswitch/` on Linux) |
+| `NEOSWITCH_STATE_DIR` | State directory (default: `~/Library/Application Support/neoswitch/` on macOS, `$XDG_CONFIG_HOME/neoswitch/` or `~/.config/neoswitch/` on Linux, `%APPDATA%\neoswitch\` on Windows) |
 | `GEMINI_API_KEY` | Gemini Developer API key |
 | `GOOGLE_GENAI_USE_VERTEXAI=true` with `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` | Use Vertex AI with Application Default Credentials instead |
 | `GEMINI_MODEL` | Backend model (default: `gemini-4-neon`) |

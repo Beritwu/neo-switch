@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -31,7 +32,15 @@ func runningClaudeCodeVersion() string {
 	if path == "" {
 		return ""
 	}
-	if name := filepath.Base(path); name != "claude" {
+	name := filepath.Base(path)
+	isClaude := name == "claude"
+	if runtime.GOOS == "windows" {
+		switch strings.ToLower(name) {
+		case "claude", "claude.exe", "claude.cmd", "claude.bat":
+			isClaude = true
+		}
+	}
+	if !isClaude {
 		if _, ok := daemon.ParseVersion(name); ok && !strings.HasPrefix(name, "v") {
 			return name
 		}

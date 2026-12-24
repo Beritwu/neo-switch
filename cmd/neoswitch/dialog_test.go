@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -120,8 +121,13 @@ func withStdin(t *testing.T, text string) {
 func TestDialogVersionHint(t *testing.T) {
 	bin := t.TempDir()
 	script := func(name, output string) string {
-		path := filepath.Join(bin, name)
-		if err := os.WriteFile(path, []byte("#!/bin/sh\necho '"+output+"'\n"), 0o755); err != nil {
+		filename, body := name, "#!/bin/sh\necho '"+output+"'\n"
+		if runtime.GOOS == "windows" {
+			// Go's os/exec runs a .cmd file through cmd.exe on Windows; a shell script has no executable extension there.
+			filename, body = name+".cmd", "@echo "+output+"\r\n"
+		}
+		path := filepath.Join(bin, filename)
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		return path

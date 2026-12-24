@@ -8,7 +8,7 @@ NeoSwitch를 사용하면 기존 Claude Code 설정, 커넥터, 권한, 다른 �
 
 [![세 단계로 NeoSwitch 설정하기](../docs/media/neoswitch-demo.gif)](../docs/media/neoswitch-demo.mp4)
 
-한 번에 한 세션씩 전환합니다 — 같은 프로젝트의 다른 창은 계속 Claude를 씁니다. 플러그인은 macOS와 Linux에서 동작하며 Windows는 아직 지원하지 않습니다.
+한 번에 한 세션씩 전환합니다 — 같은 프로젝트의 다른 창은 계속 Claude를 씁니다. 플러그인은 macOS와 Linux, 그리고 Git for Windows(Git Bash)와 Claude Code 2.1.326 이상이 설치된 Windows 11 x64에서 동작합니다. 요구 사항, 알려진 제한, 업그레이드/롤백 방법은 [docs/windows.md](../docs/windows.md)를 보세요.
 
 ## 주요 특징
 
@@ -17,7 +17,7 @@ NeoSwitch를 사용하면 기존 Claude Code 설정, 커넥터, 권한, 다른 �
 - **모델 호출 없는 즉시 명령과 실시간 할당량.** Claude Code 2.1.326 이상에서는 `/neoswitch:login`, `/neoswitch:on`, `/neoswitch:off`, `/neoswitch:status`가 모델 턴 없이 바로 응답하고 프롬프트 아래에 실제 응답 모델을 표시합니다. `/neoswitch:status`는 할당량을 쓰지 않고 5시간·주간 Antigravity 사용량 막대와 초기화 시각을 보여 줍니다(`-v`는 전체 할당량 그룹과 잔여 크레딧 포함).
 - **긴 실전 세션을 위한 설계.** ACP 세션 재사용과 청크 분할로 `agy`의 192 KB 잘림을 피하고, 경량 커스텀 에이전트로 `agy` 프롬프트 오버헤드를 약 14k에서 1k 토큰 미만으로 줄입니다. SSE keepalive ping으로 수 분 이상 걸리는 워크플로 턴을 보호하고, 병렬 도구 호출의 JSON 이스케이프 복구와 프롬프트 제안·세션 제목의 `gemini-4-hydrogen`(`gemini-4-carbon` / `gemini-3.8-flash` 폴백) 분리로 Gemini 4 Neon 할당량을 아낍니다.
 - **로컬, 격리, 되돌릴 수 있음.** 트래픽은 서명 후 CA 개인 키를 폐기하는 로컬 TLS에만 머물고, NeoSwitch는 Google OAuth 토큰을 읽거나 저장·재사용하지 않습니다. `agy`는 격리된 작업 폴더에서 실행되며 자체 파일·셸 도구는 경량 에이전트와 검증된 `PreToolUse` 훅으로 이중 차단됩니다. 끌 때는 원래 쓰던 `NODE_EXTRA_CA_CERTS`와 `ANTHROPIC_CUSTOM_HEADERS`도 복원됩니다.
-- **SSH 지원과 무중단 업데이트.** `/neoswitch:login`은 브라우저 로그인과 원격/SSH용 링크+코드 흐름을 함께 제공합니다. 플러그인 업데이트 시 열려 있는 창을 닫지 않고 새 데몬으로 포트를 자동 인계하며, 빌드나 다운로드가 실패해도 캐시된 릴리스로 폴백해 `/neoswitch:off`가 항상 동작합니다.
+- **SSH 지원과 무중단 업데이트.** `/neoswitch:login`은 브라우저 로그인과 원격/SSH용 링크+코드 흐름을 함께 제공합니다. 플러그인 업데이트 시 macOS와 Linux에서는 열려 있는 창을 닫지 않고 새 데몬으로 포트를 자동 인계하며(Windows에서는 모든 NeoSwitch 창을 닫고 업데이트 후 다시 여세요), 빌드나 다운로드가 실패해도 캐시된 릴리스로 폴백해 `/neoswitch:off`가 항상 동작합니다.
 - **여러 백엔드 지원.** 공식 `agy`로 Google 계정을 쓰거나 `GEMINI_API_KEY`, Vertex AI, 실험적 OpenAI Responses 백엔드를 선택할 수 있습니다.
 
 ## 빠른 시작
@@ -40,7 +40,7 @@ Google이나 Claude Code가 NeoSwitch가 의존하는 부분을 바꿨을 때 �
 /neoswitch:login
 ```
 
-Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://antigravity.google/download)가 없으면 `~/.local/bin`에 자동 설치한 뒤(약 230 MB) 브라우저에서 Google 로그인을 열고 이 세션을 켭니다. 원격/SSH 머신을 위한 링크도 함께 출력하므로 아무 기기에서 로그인한 뒤 Claude Code 2.1.326+ 대화 상자에 코드를 붙여 넣으세요(구버전, WSL, SSH 데스크톱 앱에서는 `/neoswitch:login <code>` 실행). 계정 전환은 `/neoswitch:login` 재실행, 현재 계정 유지는 `/neoswitch:login cancel`입니다. API 키나 Vertex AI를 쓰려면 [docs/cli.md](../docs/cli.md#gemini-api-key)(영어)를 보세요.
+Google 약관 경고를 보여 주고, macOS와 Linux에서는 공식 [Antigravity CLI(`agy`)](https://antigravity.google/download)가 없으면 `~/.local/bin`에 자동 설치하며(약 230 MB)(Windows에서는 대신 Google 다운로드 페이지를 안내합니다), 브라우저에서 Google 로그인을 열고 이 세션을 켭니다. 원격/SSH 머신을 위한 링크도 함께 출력하므로 아무 기기에서 로그인한 뒤 Claude Code 2.1.326+ 대화 상자에 코드를 붙여 넣으세요(구버전, WSL, SSH 데스크톱 앱에서는 `/neoswitch:login <code>` 실행). 계정 전환은 `/neoswitch:login` 재실행, 현재 계정 유지는 `/neoswitch:login cancel`입니다. API 키나 Vertex AI를 쓰려면 [docs/cli.md](../docs/cli.md#gemini-api-key)(영어)를 보세요.
 
 > [!WARNING]
 > [Google Antigravity 서비스 약관](https://antigravity.google/terms)(제6조)은 수정되지 않은 `agy`를 ACP를 통해 서드파티 UI나 서브에이전트로 실행하는 것은 허용하지만, Antigravity 하네스를 외부 에이전트 루프용 원시 모델 프록시(raw model proxy)로 전용하는 것은 금지하며 NeoSwitch의 Claude Code 라우팅이 이에 해당합니다. 위반 시 Antigravity 접근이 정지될 수 있습니다(이의 제기 경로가 있으며, Google은 일반 Google 계정에는 영향을 주지 않는다고 명시합니다). `/neoswitch:login`은 매번 이 경고를 다시 보여 줍니다. 이 위험을 받아들일 수 없다면 로그인하지 말고 대신 Gemini API 키나 Vertex AI를 사용하세요.
@@ -62,7 +62,7 @@ Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://a
 | **전환 범위** | **세션 단위 전환**(`/neoswitch:on`, `/neoswitch:off`); 다른 창은 계속 Claude 사용 | 전역 공급자 전환 또는 공용 로컬 라우터 | 전역 `~/.claude/settings.json` 또는 셸 환경 변수 |
 | **Claude Code 기능** | **그대로 유지** — `ANTHROPIC_AUTH_TOKEN`을 설정하지 않아 `claude.ai` 커넥터, `WebSearch`, Auto Mode, 실시간 할당량, 네이티브 mod 명령이 계속 동작 | 외부 설정 또는 라우터를 통해 관리 | `ANTHROPIC_AUTH_TOKEN`을 설정해 `claude.ai` 커넥터가 비활성화됨 |
 | **Google 로그인** | 공식 `agy`로 Google 계정 사용 — **OAuth 토큰을 읽거나 저장·재사용하지 않으며**, `agy` 자체 도구도 차단 | 주로 API 키와 서드파티 중계 사용(`agy` 연동 없음) | 로컬 OAuth 토큰을 저장하거나 읽어 비공개 엔드포인트를 직접 호출 |
-| **추천 대상** | 기존 Claude Code 설정을 유지하면서 원하는 세션만 Gemini 4 Neon으로 전환하려는 경우 | 여러 CLI, API 키, 중계 서버, MCP를 한곳에서 관리하려는 경우 | 다중 계정 로테이션, Windows 지원, Antigravity를 통한 Claude 모델 사용이 필요한 경우 |
+| **추천 대상** | 기존 Claude Code 설정을 유지하면서 원하는 세션만 Gemini 4 Neon으로 전환하려는 경우 | 여러 CLI, API 키, 중계 서버, MCP를 한곳에서 관리하려는 경우 | 다중 계정 로테이션, Antigravity를 통한 Claude 모델 사용이 필요한 경우 |
 
 ## 알아두면 좋은 점
 
@@ -71,7 +71,7 @@ Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://a
 - **설치·업데이트 후 첫 실행:** 설치나 업데이트 후 첫 NeoSwitch 명령은 검증된 릴리스 바이너리를 빌드하거나 내려받는 동안 최대 1분쯤 걸릴 수 있습니다.
 - **Auto Mode:** NeoSwitch의 내장 fail-closed 안전 분류기(Antigravity에서는 `gemini-4-hydrogen`, Claude 사용량 0, 재시작 불필요)로 바로 동작합니다. 끄려면 `NEOSWITCH_SAFEGUARD=off`를 설정하고, 본인의 Claude 로그인으로 검사하게 하려면 `CLAUDE_CODE_AUTO_MODE_SERVER=0 claude`로 시작하세요(Claude 사용량을 일부 쓰며 Claude가 응답하지 않을 때 Gemini로 폴백).
 - **하루 한 번 안내:** NeoSwitch 설정을 마치면 사용하지 않는 새 세션에 프로젝트당 하루 최대 한 번 `/neoswitch:on` 한 줄 안내가 나옵니다(`/neoswitch:off`를 실행한 프로젝트에서는 생략, `NEOSWITCH_NO_HINT=1`로 끄기).
-- **자동 업데이트:** 새 릴리스가 나오면 세션 안내와 `/neoswitch:status`가 알려 줍니다. 자동 업데이트가 켜져 있으면 새 세션이 시작될 때 열려 있는 Claude Code 창도 새 데몬으로 자동 전환됩니다.
+- **자동 업데이트:** 새 릴리스가 나오면 세션 안내와 `/neoswitch:status`가 알려 줍니다. 자동 업데이트가 켜져 있으면 macOS와 Linux에서는 새 세션이 시작될 때 열려 있는 Claude Code 창도 새 데몬으로 자동 전환됩니다. Windows에서는 업데이트 후 모든 NeoSwitch 창을 닫았다가 다시 여세요.
 
 ## 문제가 생기면
 
@@ -81,9 +81,9 @@ Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://a
 | 보이는 내용 | 해결 방법 |
 |---|---|
 | 세션 시작 안내에 NeoSwitch가 아직 설정되지 않았다고 나옴 | `/neoswitch:login`을 실행하세요. 다음 메시지부터 Gemini 4 Neon을 씁니다. |
-| `agy`가 설치되어 있지 않다는 메시지가 나옴 | `/neoswitch:login`이 자동으로 설치하지 못한 경우입니다. 터미널에서 `curl -fsSL https://antigravity.google/cli/install.sh \| bash`를 실행하거나 [Google 다운로드 페이지](https://antigravity.google/download)에서 설치한 뒤 `/neoswitch:login`을 다시 실행하세요. |
+| `agy`가 설치되어 있지 않다는 메시지가 나옴 | `/neoswitch:login`이 자동으로 설치하지 못한 경우입니다. macOS와 Linux에서는 터미널에서 `curl -fsSL https://antigravity.google/cli/install.sh \| bash`를 실행하고, Windows에서는 [Google 다운로드 페이지](https://antigravity.google/download)에서 설치한 뒤 `/neoswitch:login`을 다시 실행하세요. |
 | 모든 메시지가 연결 오류로 실패하거나, 세션 시작 안내에 이 세션이 답할 수 없다고 나온다 | `/neoswitch:off`를 실행하세요. Claude Code 2.1.326+에서는 모델 호출 없이 로컬에서 바로 Claude로 되돌립니다. 데몬 자체가 실행 중이 아니거나 실패가 계속되면 `/exit`를 입력하고 `claude`를 다시 시작하세요. 새 세션은 Claude를 쓰며 `/neoswitch:status`가 원인을 알려 줍니다. |
-| 다른 Claude Code 창이 이전 설정을 함께 쓰고 있다고 나옴 | 이 세션에서 `/neoswitch:on`을 실행하면 열려 있는 창이 현재 버전으로 자동 전환됩니다. |
+| 다른 Claude Code 창이 이전 설정을 함께 쓰고 있다고 나옴 | 이 세션에서 `/neoswitch:on`을 실행하세요. macOS와 Linux에서는 열려 있는 창이 현재 버전으로 자동 전환되고, Windows에서는 모든 NeoSwitch 창을 닫았다가 다시 여세요. |
 | 다른 인증 소스가 설정되어 `claude.ai` 커넥터가 비활성화되었다는 경고가 나온다 | 지금의 NeoSwitch는 이 경고를 일으키지 않습니다. 이전 버전이 원인이었습니다. 플러그인을 업데이트하세요(아래 참고). 그래도 나오면 다른 도구가 Claude Code에 `ANTHROPIC_AUTH_TOKEN`이나 `ANTHROPIC_API_KEY`를 설정한 것입니다. |
 | 다른 프로그램이 NeoSwitch가 쓰던 포트를 점유했다고 나옴 | NeoSwitch가 이미 빈 포트로 옮기고 이 프로젝트의 다음 세션을 Claude로 돌려놓았습니다. 새 세션을 시작하고(Claude 사용), Gemini를 쓰려면 `/neoswitch:on`을 실행하세요. |
 | NeoSwitch가 프로그램을 내려받지 못했다고 나옴 | 인터넷 연결을 확인하고 Claude Code를 다시 시작하세요. 이 컴퓨터에서 전에 NeoSwitch가 실행된 적이 있으면 다운로드될 때까지 캐시된 이전 버전을 계속 씁니다. |
@@ -98,7 +98,7 @@ Google 약관 경고를 보여 주고, 공식 [Antigravity CLI(`agy`)](https://a
 
 - `/neoswitch:off`는 이 세션을 다음 메시지부터 본인의 Claude 로그인으로 Claude에 돌려놓습니다. `/neoswitch:on`은 다시 설정하지 않고 Gemini 4 Neon으로 다시 전환합니다. 세션을 닫으면 전환도 끝나며, 새 세션은 모두 Claude로 시작합니다.
 
-직접 업데이트하려면 터미널에서 다음을 실행한 뒤 새 Claude Code 세션을 여세요(이미 열려 있는 창도 새 버전으로 자동 전환됩니다).
+직접 업데이트하려면 터미널에서 다음을 실행한 뒤 새 Claude Code 세션을 여세요(macOS와 Linux에서는 이미 열려 있는 창도 새 버전으로 자동 전환됩니다. Windows에서는 먼저 모든 NeoSwitch 창을 닫고 업데이트 후 다시 여세요).
 
 ```bash
 claude plugin marketplace update neoswitch
@@ -121,8 +121,8 @@ claude plugin marketplace remove neoswitch
 
 | 내용 | 위치 |
 |---|---|
-| 플러그인이 내려받거나 빌드한 NeoSwitch 프로그램 | `$XDG_CACHE_HOME/neoswitch/`, `XDG_CACHE_HOME`이 없으면 `~/.cache/neoswitch/` |
-| 상태 파일, TLS 번들, 격리된 `agy` 작업 폴더, `daemon.log` | `NEOSWITCH_STATE_DIR`가 설정되어 있으면 그곳, 아니면 macOS는 `~/Library/Application Support/neoswitch/`, Linux는 `$XDG_CONFIG_HOME/neoswitch/` 또는 `~/.config/neoswitch/` |
+| 플러그인이 내려받거나 빌드한 NeoSwitch 프로그램 | `$XDG_CACHE_HOME/neoswitch/`, `XDG_CACHE_HOME`이 없으면 `~/.cache/neoswitch/`(Windows의 Git Bash는 홈 디렉터리, 보통 `C:/Users/<you>/.cache/neoswitch/` 사용) |
+| 상태 파일, TLS 번들, 격리된 `agy` 작업 폴더, `daemon.log` | `NEOSWITCH_STATE_DIR`가 설정되어 있으면 그곳, 아니면 macOS는 `~/Library/Application Support/neoswitch/`, Linux는 `$XDG_CONFIG_HOME/neoswitch/` 또는 `~/.config/neoswitch/`, Windows는 `%APPDATA%\neoswitch\` |
 
 Google 로그인 정보는 NeoSwitch가 아니라 `agy`가 보관하며 그대로 남습니다. `/neoswitch:login`이 설치한 경우를 포함해 `agy` 자체도 남습니다.
 
