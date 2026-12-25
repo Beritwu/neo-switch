@@ -3,11 +3,16 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
 
 	acp "github.com/coder/acp-go-sdk"
+	"google.golang.org/genai"
+
+	"github.com/yldm-ai/neo-switch/internal/protocol"
+	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
 // JudgeSafeguard runs a plain-text Auto Mode safety classification prompt in a fresh,
@@ -20,6 +25,14 @@ import (
 // agy slash commands, never pollutes the idle session pool, and fails closed if agy
 // attempts any tool call.
 func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt string) (string, error) {
+	return a.JudgeSafeguardTraced(ctx, system, prompt, nil)
+}
+
+// JudgeSafeguardTraced runs the safety classifier under the same logical turn
+// accounting as the request it protects. Safety checks are never disabled by
+// auxiliary configuration: when the configured safeguard model is restricted,
+// the main model runs the check and a diagnostic records the override.
+func (a *AntigravityACP) JudgeSafeguardTraced(ctx context.Context, system, prompt string, turn *protocol.Turn) (string, error) {
 	if a.unguarded.Load() {
 		return "", unguardedError
 	}
@@ -39,6 +52,17 @@ func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt stri
 		systemAppend = agyCommands.text(system)
 	}
 	model, kind := a.safeguardSessionModel(c)
+	cfg := acpAuxiliaryConfig()
+	if !cfg.AllowsPurpose("safeguard") || !cfg.AllowsModel(model) {
+		if turn != nil {
+			turn.AddDiagnostic(protocol.Diagnostic{
+				Code: "auxiliary_policy_override", Stage: protocol.StageAuxiliary,
+				Message:  fmt.Sprintf("safeguard model %q is restricted by auxiliary configuration; safety judgment is never disabled and uses main model %q instead", model, a.model),
+				Severity: "warning",
+			})
+		}
+		model, kind = a.model, sessionModelMain
+	}
 	s, err := a.newSession(ctx, c, model, systemAppend, kind)
 	if err != nil {
 		return "", err
@@ -61,7 +85,21 @@ func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt stri
 	if !s.systemPrompted {
 		fullPrompt = agyCommands.text(system + "\n\n" + prompt)
 	}
-	_, err = a.prompt(ctx, c, s, acpPiece{text: fullPrompt}, acp.SessionConfigValueId("low"), func(update acp.SessionUpdate) {
+	judgeReq := translate.Request{
+		Mode: protocol.ModeCompat, PolicyRev: protocol.PolicyRev, Trace: turn,
+		Purpose: "safeguard", RequestedEffort: "low", ThinkingLevel: genai.ThinkingLevelLow,
+	}
+	if turn != nil {
+		judgeReq.Mode = turn.Mode()
+		judgeReq.PolicyRev = turn.Policy()
+		judgeReq.RequestedModel = turn.RequestedModel()
+	}
+	opt := promptTraceOptions{
+		req: judgeReq, purpose: "safeguard", trigger: "auto_mode_safety",
+		parentAttemptID: acpLastAttemptID(turn, "main", "replay"),
+		segment:         1, segments: 1, generation: 1,
+	}
+	_, _, err = a.promptTraced(ctx, c, s, acpPiece{text: fullPrompt}, acp.SessionConfigValueId("low"), func(update acp.SessionUpdate) {
 		if update.ToolCall != nil {
 			mu.Lock()
 			sawToolCall = true
@@ -73,7 +111,7 @@ func (a *AntigravityACP) JudgeSafeguard(ctx context.Context, system, prompt stri
 			raw.WriteString(chunk.Content.Text.Text)
 			mu.Unlock()
 		}
-	})
+	}, opt)
 	if err != nil {
 		return "", err
 	}

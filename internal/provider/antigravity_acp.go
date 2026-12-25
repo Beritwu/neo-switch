@@ -27,6 +27,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/yldm-ai/neo-switch/internal/daemon"
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -371,13 +372,81 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		auxiliary: req.Origin.Class == "auxiliary" && req.Origin.Agent == "",
 		ephemeral: req.Origin.AutoModeCheck,
 		started:   time.Now(),
+		request:   req,
 	}
 	x.role, x.owner = originRole(req.Origin)
 	c.trackOwner(x.owner)
 	x.ownerTracked = true
-	keys := historyKeys(req.Contents)
+	purpose := acpRequestPurpose(req)
+	if purpose == "" {
+		purpose = "main"
+	}
+	// Auxiliary-call policy is checked before any session or generation starts.
+	// Safety checks are never silently disabled: when restricted they fall back
+	// to the main model with a caller-visible diagnostic.
+	if acpIsAuxiliaryPurpose(purpose) || purpose == "safeguard" || purpose == "search" {
+		cfg := acpAuxiliaryConfig()
+		if !cfg.AllowsPurpose(purpose) || !cfg.AllowsModel(reqModel) {
+			if acpSafetyPurpose(purpose) {
+				fallback := a.model
+				if req.Trace != nil {
+					req.Trace.AddDiagnostic(protocol.Diagnostic{
+						Code: "auxiliary_policy_override", Stage: protocol.StageAuxiliary,
+						Message:  fmt.Sprintf("safety judgment (%s) cannot be disabled by auxiliary configuration; using main model %q", purpose, fallback),
+						Severity: "warning",
+					})
+				}
+				if reqModel != fallback {
+					reqModel = fallback
+					x.model = fallback
+					reqModelKind = sessionModelMain
+				}
+			} else if acpStrict(req) {
+				x.release()
+				return nil, protocol.Errorf(protocol.ReasonAuxiliaryPolicyDenied, protocol.StageAuxiliary, false, 400, "invalid_request_error",
+					fmt.Sprintf("strict mode auxiliary policy denies purpose %q on model %q; no generation was started", purpose, reqModel))
+			} else {
+				fallback := a.model
+				if req.Trace != nil {
+					req.Trace.AddDiagnostic(protocol.Diagnostic{
+						Code: "auxiliary_degraded", Stage: protocol.StageAuxiliary,
+						Message:  fmt.Sprintf("auxiliary request (%s) is restricted by configuration; main model %q answers instead", purpose, fallback),
+						Severity: "warning",
+					})
+				}
+				if reqModel != fallback {
+					reqModel = fallback
+					x.model = fallback
+					reqModelKind = sessionModelMain
+				}
+			}
+		}
+	}
+	plan, planErr := buildACPInputPlan(req, c.imagePrompts)
+	if planErr != nil {
+		if plan != nil && req.Trace != nil {
+			for i := range plan.blocks {
+				if plan.blocks[i].Disposition == "" {
+					plan.blocks[i].Disposition = "not_sent"
+				}
+			}
+			plan.record(req.Trace)
+		}
+		x.release()
+		return nil, planErr
+	}
+	x.plan = plan
+	plan.record(req.Trace)
+	historyOpts := historyKeyOptionsFor(req)
+	protocolKey := acpSessionProtocolKey(req)
+	strict := acpStrict(req)
+	keys := historyKeysWithOptions(req.Contents, historyOpts)
+	x.historyOpts = historyOpts
+	x.protocolKey = protocolKey
+	x.strict = strict
 	pieces, continued := a.continuation(ctx, x, req, keys, reqModelKind)
 	fresh := x.session == nil
+	historyNoted := false
 	for attempt := 0; attempt < 2; attempt++ {
 		if fresh {
 			// Only NeoSwitch's own instructions go in the session system prompt; Claude Code's system instructions and tool definitions stay in the prompt (see acpAnswerInstructions).
@@ -385,8 +454,9 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				x.release()
 				return nil, err
 			}
+			x.session.protocolKey = protocolKey
 			x.model = x.session.model
-			pieces = a.freshPieces(x.session, req, c.imagePrompts)
+			pieces = a.freshPiecesPlanned(x.session, req, c.imagePrompts, plan)
 			continued = ""
 			if x.role == roleOther && !x.ephemeral && len(req.Contents) > 0 {
 				x.branch = keys[len(req.Contents)-1]
@@ -397,7 +467,34 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 		if x.session.systemPrompted {
 			instructions = ""
 		}
-		prompts := acpPrompts(pieces, instructions, continued)
+		prompts := acpPromptsPlanned(pieces, instructions, continued)
+		if len(prompts) > 1 {
+			cfg := acpAuxiliaryConfig()
+			if !cfg.AllowsPurpose("replay") || !cfg.AllowsModel(x.session.model) {
+				if strict {
+					c.closeSessions([]*acpSession{x.session})
+					x.release()
+					return nil, protocol.Errorf(protocol.ReasonAuxiliaryPolicyDenied, protocol.StageAuxiliary, false, 400, "invalid_request_error",
+						fmt.Sprintf("strict mode auxiliary policy denies replay on model %q for a %d-segment request; no prompt was sent", x.session.model, len(prompts)))
+				}
+				req.Trace.AddDiagnostic(protocol.Diagnostic{
+					Code: "auxiliary_degraded", Stage: protocol.StageAuxiliary,
+					Message:  fmt.Sprintf("context replay (%d segments) is restricted by auxiliary configuration; continuing with model %q", len(prompts), x.session.model),
+					Severity: "warning",
+				})
+			}
+		}
+		historyCovered := 0
+		if !fresh {
+			historyCovered = x.fromMsg
+		}
+		plan.historyCovered = historyCovered
+		segments := plan.segmentRecords(prompts)
+		plan.applySegments(segments, historyCovered)
+		plan.record(req.Trace)
+		if req.Trace != nil {
+			req.Trace.SetSegments(segments)
+		}
 		if len(prompts) > 1 {
 			size := 0
 			for _, prompt := range prompts {
@@ -459,10 +556,72 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 			effectiveTarget = ""
 		}
 		finalLevel := effectiveTarget
+		var compatEffortReasons []string
+		if strict {
+			if _, _, preflightErr := a.acpCheckStrictEffort(req, x.session, lowThinkingRequest(req), targetLevel, string(targetLevel)); preflightErr != nil {
+				c.closeSessions([]*acpSession{x.session})
+				x.release()
+				return nil, preflightErr
+			}
+			if err := acpCheckSelectionAck(req.Trace, x.session); err != nil {
+				c.closeSessions([]*acpSession{x.session})
+				x.release()
+				return nil, err
+			}
+			// Strict locks effort across every segment and confirms restoration
+			// after replay instead of lowering intermediate prompts.
+			finalLevel = effectiveTarget
+		} else {
+			if err := acpCheckSelectionAck(req.Trace, x.session); err != nil {
+				acpLogger.Warn("Antigravity model selection acknowledgement conflicts with requested model", "error", err)
+			}
+			requested := acpRequestedEffort(req)
+			unknownEffort := requested != "" && req.ThinkingLevel == "" && !req.EffortApproximate
+			if unknownEffort {
+				compatEffortReasons = append(compatEffortReasons, fmt.Sprintf("requested effort %q is unknown to NeoSwitch and has no upstream thought level mapping", requested))
+			}
+			if targetLevel != "" && !offersConfigValue(x.session.options, acpThoughtLevel, targetLevel) && !unknownEffort {
+				compatEffortReasons = append(compatEffortReasons, fmt.Sprintf("requested effort %q is not offered by model %q (thought level %q unavailable)", requested, x.session.model, targetLevel))
+			}
+			if requested != "" && requested != "low" {
+				if req.EffortApproximate {
+					compatEffortReasons = append(compatEffortReasons, fmt.Sprintf("requested effort %q was mapped approximately to thought level %q", requested, acpSentEffortLabel(effectiveTarget, effectiveTarget != "")))
+				}
+				if lowThinkingRequest(req) {
+					compatEffortReasons = append(compatEffortReasons, fmt.Sprintf("requested effort %q was capped to low for this background/auxiliary request", requested))
+				}
+			}
+		}
 		if finalLevel == "" {
 			finalLevel = x.session.defaultLevel
 		}
+		if len(compatEffortReasons) > 0 && req.Trace != nil {
+			reasons := append(compatEffortReasons, fmt.Sprintf("upstream uses effort %q", acpSentEffortLabel(finalLevel, false)))
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: protocol.ReasonEffortDegraded, Stage: protocol.StageValidation,
+				Message:  strings.Join(reasons, "; "),
+				Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded,
+			})
+		}
 		canRestore := finalLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, finalLevel)
+		degradeAllowed := true
+		historyReuse := x.reuseMode
+		if fresh || historyReuse == "" {
+			historyReuse = "new_session"
+		}
+		historyRef := ""
+		if n := len(keys); n > 0 && keys[n-1] != "" {
+			historyRef = "history_" + keys[n-1][:16]
+		}
+		historyCount := len(req.Contents)
+		if !historyNoted && historyReuse != "new_session" && req.Trace != nil {
+			historyNoted = true
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: "history_reused", Stage: protocol.StageRequest,
+				Message:  fmt.Sprintf("reused session history (%s) for %d messages (from message %d)", historyReuse, historyCount, x.fromMsg),
+				Severity: "info",
+			})
+		}
 		var emittedText, emittedThought atomic.Bool
 		var staleErr *staleACPSessionError
 		retriedStale := false
@@ -487,13 +646,85 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				}
 			}
 			promptLevel := effectiveTarget
-			if i < len(prompts)-1 && canRestore {
+			if strict {
+				// Strict never lowers effort for replay or output segments; every
+				// prompt uses the locked level and confirms it upstream.
+				promptLevel = finalLevel
+			} else if i < len(prompts)-1 && canRestore {
 				// Intermediate replay prompts only ask agy to reply "ok"; run them at low thinking so multi-prompt replay does not burn minutes on high/xhigh.
 				promptLevel = acp.SessionConfigValueId("low")
 			} else if i == len(prompts)-1 && canRestore && (len(prompts) > 1 || (x.session.level != "" && x.session.level != finalLevel)) {
 				promptLevel = finalLevel
 			}
-			if x.result, err = a.prompt(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink)); err != nil {
+			promptPurpose := purpose
+			generation := 1
+			segmentTrigger := ""
+			if i < len(prompts)-1 {
+				promptPurpose = "replay"
+				generation = 0
+				segmentTrigger = "context_replay"
+			}
+			// Strict rejects an unoffered level before the provider call; compat
+			// keeps best-effort behavior with caller-visible diagnostics.
+			opt := promptTraceOptions{
+				req: req, purpose: promptPurpose, segment: i + 1, segments: len(prompts),
+				generation: generation, historyReuse: historyReuse, historyRef: historyRef,
+				degradeAllowed: &degradeAllowed, trigger: segmentTrigger,
+			}
+			resp, promptAckValue, promptErr := a.promptTraced(ctx, c, x.session, prompt, promptLevel, answerUpdates(textSink, thoughtSink), opt)
+			if promptAckValue.AttemptID != "" {
+				x.lastAttemptID = promptAckValue.AttemptID
+			}
+			if promptErr != nil {
+				segReason := protocol.ReasonUpstreamError
+				var perr *protocol.Error
+				if errors.As(promptErr, &perr) && perr.ReasonCode != "" {
+					segReason = perr.ReasonCode
+				}
+				if req.Trace != nil {
+					req.Trace.UpdateSegment(i+1, "error", segReason)
+				}
+				if i < len(segments) {
+					plan.markDelivered(segments[i], false, segReason)
+					plan.record(req.Trace)
+				}
+			} else {
+				segReason := acpTerminationReason(resp.StopReason)
+				if req.Trace != nil {
+					req.Trace.UpdateSegment(i+1, acpStopReasonLabel(resp.StopReason), segReason)
+				}
+				if i < len(segments) {
+					plan.markDelivered(segments[i], resp.StopReason == acp.StopReasonEndTurn, segReason)
+					plan.record(req.Trace)
+				}
+			}
+			if promptErr != nil {
+				err = promptErr
+			} else {
+				x.result, err = resp, nil
+			}
+			if err == nil && i < len(prompts)-1 && x.result.StopReason != acp.StopReasonEndTurn {
+				// Every replay segment must reach a normal terminal state; a
+				// rejected, truncated, cancelled or missing terminal stops before
+				// any later segment is sent and discards the incomplete context.
+				var termErr error
+				switch x.result.StopReason {
+				case acp.StopReasonMaxTokens:
+					termErr = protocol.Errorf(protocol.ReasonSegmentTruncated, protocol.StageTermination, false, 502, "api_error",
+						fmt.Sprintf("context segment %d/%d was truncated (stop reason max_tokens); later segments were not sent and the incomplete context was discarded", i+1, len(prompts)))
+				case acp.StopReasonRefusal:
+					termErr = protocol.Errorf(protocol.ReasonSegmentRejected, protocol.StageTermination, false, 502, "api_error",
+						fmt.Sprintf("context segment %d/%d was rejected by upstream (stop reason refusal); later segments were not sent and the incomplete context was discarded", i+1, len(prompts)))
+				case acp.StopReasonCancelled:
+					termErr = protocol.Errorf(protocol.ReasonUpstreamCancelled, protocol.StageTermination, false, 502, "api_error",
+						fmt.Sprintf("context segment %d/%d was cancelled upstream; later segments were not sent", i+1, len(prompts)))
+				default:
+					termErr = protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, 502, "api_error",
+						fmt.Sprintf("context segment %d/%d gave no normal terminal state (stop reason %q); later segments were not sent and the incomplete context was discarded", i+1, len(prompts), x.result.StopReason))
+				}
+				err = termErr
+			}
+			if err != nil {
 				if !fresh && attempt == 0 && i == 0 && errors.As(err, &staleErr) && !emittedThought.Load() && (!emittedText.Load() || staleErr.fromErrorLine) {
 					acpLogger.Warn("Antigravity reused session was rejected as stale; starting a fresh session", "class", req.Origin.Class, "kind", req.Origin.Kind, "from_error_line", staleErr.fromErrorLine)
 					if onReset != nil {
@@ -520,6 +751,13 @@ func (a *AntigravityACP) run(ctx context.Context, req translate.Request, onText,
 				if errors.As(err, &staleErr) {
 					err = staleErr.wrapped
 				}
+				if req.Trace != nil {
+					for j := i + 1; j < len(segments); j++ {
+						req.Trace.UpdateSegment(segments[j].Index, "not_sent", "not_sent")
+					}
+				}
+				plan.markUnsent(segments, i+2, "not_sent")
+				plan.record(req.Trace)
 				c.closeSessions([]*acpSession{x.session})
 				x.release()
 				return nil, err
@@ -567,6 +805,18 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 			}
 			acpLogger.Warn("Antigravity mismatched closing punctuation in a multi-Edit tool batch; repaired locally", logArgs...)
 		}
+		repairType := "deterministic_tail:" + tailFixed
+		if escaped > 0 {
+			repairType = "deterministic_quote_escape"
+		}
+		if req.Trace != nil {
+			req.Trace.RecordRepair(x.lastAttemptID, "malformed_tool_envelope", repairType, rawAnswer, patched)
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: "local_repair", Stage: protocol.StageTool,
+				Message:  fmt.Sprintf("deterministic local repair (%s) applied to malformed tool call; input and output digests recorded", repairType),
+				Severity: "info",
+			})
+		}
 		onText(patched)
 		return false, tailFixed, nil
 	} else if len(rawAnswer) >= quoteRepairMinBytes {
@@ -589,10 +839,79 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 		}
 		acpLogger.Warn("Antigravity malformed tool call could not be repaired by the tool's parameters", args...)
 	}
+	if acpStrict(req) && acpWriteLikeRepair(rawAnswer, names) {
+		if req.Trace != nil {
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: protocol.ReasonParamRepairDenied, Stage: protocol.StageTool,
+				Message:  "strict mode refused model-based rewrite of write-like tool arguments after deterministic repair was not applicable",
+				Severity: "error", ReasonCode: protocol.ReasonParamRepairDenied,
+			})
+		}
+		return false, "", protocol.Errorf(protocol.ReasonParamRepairDenied, protocol.StageTool, false, 502, "api_error",
+			"strict mode refuses to let a model rewrite write-like tool parameters; no tool call was delivered")
+	}
+	if acpStrict(req) {
+		// Deterministic format repairs above are allowed; anything that needs a
+		// model to resolve ambiguous tool/action boundaries or tool values is
+		// rejected for the whole batch instead of being guessed.
+		ambiguousAction := reason == "multiple tool calls in tool_uses"
+		ambiguousValue := canSurgicalQuoteRepairWithStop(rawAnswer, x.result.StopReason, malformed)
+		if ambiguousAction || ambiguousValue {
+			detail := "ambiguous tool call value quoting"
+			if ambiguousAction {
+				detail = "ambiguous tool/action boundaries or action count"
+			}
+			if req.Trace != nil {
+				req.Trace.AddDiagnostic(protocol.Diagnostic{
+					Code: protocol.ReasonToolBatchRejected, Stage: protocol.StageTool,
+					Message:  "strict mode rejected the whole tool batch: " + detail + "; deterministic repair did not apply and model disambiguation is not allowed",
+					Severity: "error", ReasonCode: protocol.ReasonToolBatchRejected,
+				})
+			}
+			return false, "", protocol.Errorf(protocol.ReasonToolBatchRejected, protocol.StageTool, false, 502, "api_error",
+				"strict mode rejected the whole tool batch ("+detail+"); zero tool calls were delivered")
+		}
+	}
+	helperModel, _, helperAllowed := a.repairModelPolicy(x)
+	sessionModel := x.session.model
+	if sessionModel == "" {
+		sessionModel = acpRequestedModel(req)
+	}
+	repairCfg := acpAuxiliaryConfig()
+	sessionAllowed := repairCfg.AllowsPurpose("param_repair") && repairCfg.AllowsModel(sessionModel)
+	denyRepair := func(strict bool, detail string) error {
+		if strict {
+			if req.Trace != nil {
+				req.Trace.AddDiagnostic(protocol.Diagnostic{
+					Code: protocol.ReasonAuxiliaryPolicyDenied, Stage: protocol.StageAuxiliary,
+					Message:  fmt.Sprintf("strict mode auxiliary policy denies model-based parameter repair (%s); no repair request was sent", detail),
+					Severity: "error", ReasonCode: protocol.ReasonAuxiliaryPolicyDenied,
+				})
+			}
+			return protocol.Errorf(protocol.ReasonAuxiliaryPolicyDenied, protocol.StageAuxiliary, false, 400, "invalid_request_error",
+				fmt.Sprintf("strict mode auxiliary policy denies model-based parameter repair (%s); no repair request was sent", detail))
+		}
+		if req.Trace != nil {
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: protocol.ReasonParamRepairDenied, Stage: protocol.StageAuxiliary,
+				Message:  fmt.Sprintf("model-based parameter repair is restricted by auxiliary configuration (%s); no repair model call was made and deterministic repair did not apply", detail),
+				Severity: "error", ReasonCode: protocol.ReasonParamRepairDenied,
+			})
+		}
+		return protocol.Errorf(protocol.ReasonParamRepairDenied, protocol.StageAuxiliary, false, 502, "api_error",
+			"model-based parameter repair is disabled by auxiliary configuration ("+detail+"); deterministic repair did not apply and no repair request was sent")
+	}
+	if !helperAllowed && !sessionAllowed {
+		detail := fmt.Sprintf("purpose param_repair restricted or model %q not allowed", sessionModel)
+		if sessionModel != helperModel && helperModel != "" {
+			detail = fmt.Sprintf("purpose param_repair restricted or models %q/%q not allowed", sessionModel, helperModel)
+		}
+		return false, "", denyRepair(acpStrict(req), detail)
+	}
 	if reason == "multiple tool calls in tool_uses" && (multiReason == "non-edit tool" || multiReason == "no edit schema") && canSurgicalQuoteRepairWithStop(rawAnswer, x.result.StopReason, malformed) {
 		if cand, ok := planMultiToolSchemaRepairWithOptions(rawAnswer, malformed, shapes, names, allowMissingOuterBrace); ok {
 			started := time.Now()
-			if a.verifyMultiToolBoundaries(ctx, x, cand, names) {
+			if a.verifyMultiToolBoundaries(ctx, x, cand, names, rawAnswer) {
 				logArgs := []any{"bytes", len(rawAnswer), "calls", cand.calls, "quotes", cand.escaped, "elapsed", time.Since(started).Round(time.Millisecond)}
 				if cand.tailFixed != "" {
 					logArgs = append(logArgs, "tail_fix", cand.tailFixed)
@@ -614,6 +933,9 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 			acpLogger.Warn("Antigravity tagged quote repair did not resolve malformed tool call; checking fallback", "bytes", len(rawAnswer), "rounds", rounds, "elapsed", time.Since(started).Round(time.Millisecond), "error", malformed.cause)
 		}
 	}
+	if !sessionAllowed {
+		return false, "", denyRepair(acpStrict(req), fmt.Sprintf("model %q is not allowed for same-session rewrite", sessionModel))
+	}
 	if len(rawAnswer) >= largeRewriteGuardBytes {
 		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Until(deadline) < largeRewriteMinRemaining {
 			acpLogger.Warn("Skipping full tool-call rewrite because remaining timeout budget is too small", "bytes", len(rawAnswer), "remaining", time.Until(deadline).Round(time.Second))
@@ -624,7 +946,10 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 	}
 	started := time.Now()
 	repairLevel := acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
-	if lowThinkingRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
+	if acpStrict(req) {
+		// Strict never lowers the locked effort for repair.
+		repairLevel = acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel)))
+	} else if lowThinkingRequest(req) || (x.session.defaultLevel != "" && offersConfigValue(x.session.options, acpThoughtLevel, x.session.defaultLevel)) {
 		repairLevel = acp.SessionConfigValueId("low")
 	}
 	rewriteArgs := []any{"bytes", len(rawAnswer), "level", repairLevel, "error", malformed.cause}
@@ -649,14 +974,36 @@ func (a *AntigravityACP) repairToolUse(ctx context.Context, x *acpExchange, req 
 	} else if malformed.snippet != "" {
 		repair = fmt.Sprintf(acpToolUseRepair, malformed.cause.Error()+"; near: "+agyCommands.text(malformed.snippet))
 	}
-	result, err := a.prompt(ctx, x.c, x.session, acpPiece{text: repair}, repairLevel, answerText(onText))
+	var rewritten strings.Builder
+	collect := func(s string) {
+		rewritten.WriteString(s)
+		onText(s)
+	}
+	repairOpt := promptTraceOptions{
+		req: req, purpose: "param_repair", parentAttemptID: x.lastAttemptID,
+		trigger: "malformed_tool_envelope", repairType: "model_rewrite",
+		beforeDigest: protocol.Digest(rawAnswer), generation: 1, segments: 1, segment: 1,
+	}
+	result, ack, err := a.promptTraced(ctx, x.c, x.session, acpPiece{text: repair}, repairLevel, answerText(collect), repairOpt)
 	if err != nil {
 		acpLogger.Warn("Antigravity malformed tool-call rewrite failed", "bytes", len(rawAnswer), "level", repairLevel, "elapsed", time.Since(started).Round(time.Millisecond))
 		x.c.closeSessions([]*acpSession{x.session})
 		x.release()
 		return true, "", err
 	}
+	if req.Trace != nil && ack.AttemptID != "" {
+		after := protocol.Digest(rewritten.String())
+		req.Trace.UpdateAttempt(ack.AttemptID, func(rec *protocol.AttemptRecord) {
+			rec.AfterDigest = after
+		})
+		req.Trace.AddDiagnostic(protocol.Diagnostic{
+			Code: "model_repair", Stage: protocol.StageTool,
+			Message:  "model-based parameter rewrite succeeded; request/response digests recorded",
+			Severity: "info",
+		})
+	}
 	x.result = result
+	x.lastAttemptID = ack.AttemptID
 	return true, "", nil
 }
 
@@ -736,6 +1083,10 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	systemKey, toolsKey := textKey(rawSystem), textKey(rawTools)
 	curToolHashes, curToolDecls, canToolDelta := toolDeclarationSnapshot(req.Config, rawTools)
 	reqRoles := contentRoles(req.Contents)
+	claimOpts := sessionClaimOptions{strict: acpStrict(req), protocolKey: acpSessionProtocolKey(req), owner: x.owner}
+	claimIdle := func() (*acpSession, int, int, string, keyMismatchDetail) {
+		return x.c.claimWithOptions(keys, reqRoles, x.role, x.owner, x.model, claimOpts)
+	}
 	buildPieces := func(sess *acpSession, start int, isForked bool, skipped int) ([]acpPiece, string, int, int, int) {
 		continued := acpContinued
 		switch {
@@ -775,10 +1126,13 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		for _, tp := range toolPieces {
 			toolsBytes += len(tp.text)
 		}
-		r := &promptRenderer{acceptImages: x.c.imagePrompts}
+		r := &promptRenderer{acceptImages: x.c.imagePrompts, plan: x.plan}
 		lastMsgBytes := 0
-		for _, content := range req.Contents[start:] {
-			entry := r.entry(content)
+		for idx, content := range req.Contents[start:] {
+			if content == nil {
+				continue
+			}
+			entry := r.entryAt(start+idx, content)
 			lastMsgBytes = len(entry.text)
 			pieces = append(pieces, entry)
 		}
@@ -814,7 +1168,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 		preLast           int
 	)
 	if x.role == roleCompaction && x.c.sessionFork {
-		if src, srcFrom, srcSkip, release := x.c.acquireCompactionForkSource(keys, x.owner, x.model); src != nil {
+		if src, srcFrom, srcSkip, release := x.c.acquireCompactionForkSourceOpts(keys, x.owner, x.model, claimOpts); src != nil {
 			var clone *acpSession
 			var err error
 			func() {
@@ -830,24 +1184,24 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 					missDetail = x.c.missSnapshot(x.owner, len(req.Contents))
 				} else {
 					acpLogger.Warn("Antigravity compaction fork failed; claiming idle session instead", "error", err, "class", req.Origin.Class, "kind", req.Origin.Kind)
-					s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
+					s, from, skipped, miss, missDetail = claimIdle()
 				}
 			} else {
 				s, from, skipped, forked = clone, srcFrom, srcSkip, true
 				x.model = s.model
 			}
 		} else {
-			s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
+			s, from, skipped, miss, missDetail = claimIdle()
 		}
 	} else {
-		s, from, skipped, miss, missDetail = x.c.claimWithRoles(keys, reqRoles, x.role, x.owner, x.model)
+		s, from, skipped, miss, missDetail = claimIdle()
 	}
 	if s == nil {
 		if !x.c.sessionFork {
 			forkSkip = "fork_disabled"
 		} else if miss == "stale_session" {
 			forkSkip = "fork_error"
-		} else if src, srcFrom, release, acqMiss := x.c.acquireForkSourceDetail(keys, x.ccSession, x.model, 1); src != nil {
+		} else if src, srcFrom, release, acqMiss := x.c.acquireForkSourceDetailOpts(keys, x.ccSession, x.model, 1, claimOpts); src != nil {
 			var clone *acpSession
 			var srcPieces []acpPiece
 			var srcContinued string
@@ -899,7 +1253,7 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 			branchForkSkip := ""
 			if !x.c.sessionFork {
 				branchForkSkip = "fork_disabled"
-			} else if src, srcFrom, release, acqMiss := x.c.acquireForkSourceDetail(keys, x.ccSession, x.model, from); src != nil {
+			} else if src, srcFrom, release, acqMiss := x.c.acquireForkSourceDetailOpts(keys, x.ccSession, x.model, from, claimOpts); src != nil {
 				var clone *acpSession
 				var srcPieces []acpPiece
 				var srcContinued string
@@ -945,6 +1299,8 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 	switch {
 	case forked:
 		x.reuseMode = "fork"
+	case skipped > 0:
+		x.reuseMode = "compaction"
 	case from < n-1:
 		x.reuseMode = "branch"
 	default:
@@ -969,6 +1325,10 @@ func (a *AntigravityACP) continuation(ctx context.Context, x *acpExchange, req t
 
 // freshPieces renders the whole request for a new session and records what the session reads.
 func (a *AntigravityACP) freshPieces(s *acpSession, req translate.Request, acceptImages bool) []acpPiece {
+	return a.freshPiecesPlanned(s, req, acceptImages, nil)
+}
+
+func (a *AntigravityACP) freshPiecesPlanned(s *acpSession, req translate.Request, acceptImages bool, plan *acpInputPlan) []acpPiece {
 	rawSystem, rawTools := rawContext(req)
 	s.system, s.systemText, s.tools = textKey(rawSystem), rawSystem, textKey(rawTools)
 	if hashes, _, ok := toolDeclarationSnapshot(req.Config, rawTools); ok {
@@ -976,7 +1336,7 @@ func (a *AntigravityACP) freshPieces(s *acpSession, req translate.Request, accep
 	} else {
 		s.toolHashes = nil
 	}
-	return conversationPieces(req, acceptImages)
+	return conversationPiecesPlanned(req, acceptImages, plan)
 }
 
 type sessionModelKind int
@@ -1053,9 +1413,18 @@ func (a *AntigravityACP) configureSessionModel(ctx context.Context, c *acpConn, 
 		return a.requestErrorFor(ctx, c, model, "select Antigravity model "+model, err)
 	}
 	s.model = model
+	s.modelAck = ""
 	// The options depend on the model: some models offer no xhigh thought level, for one.
 	if len(selected.ConfigOptions) > 0 {
 		s.options = selected.ConfigOptions
+		if ack := currentConfigValue(selected.ConfigOptions, acpModel); ack != "" {
+			s.modelAck = string(ack)
+		}
+		s.levelAck = currentConfigValue(selected.ConfigOptions, acpThoughtLevel)
+	} else {
+		// Some agy versions answer with an empty option list; the selection
+		// acknowledgement is then unknown, never assumed.
+		s.levelAck = ""
 	}
 	s.defaultLevel = currentConfigValue(s.options, acpThoughtLevel)
 	return nil
@@ -1116,6 +1485,8 @@ func (a *AntigravityACP) forkSession(ctx context.Context, c *acpConn, src *acpSe
 		systemText:            src.systemText,
 		tools:                 src.tools,
 		toolHashes:            maps.Clone(src.toolHashes),
+		protocolKey:           src.protocolKey,
+		explicitOwner:         src.explicitOwner,
 		msgCount:              src.msgCount,
 		tailKeys:              slices.Clone(src.tailKeys),
 		prefixHashes:          slices.Clone(src.prefixHashes),
@@ -1188,6 +1559,189 @@ func (a *AntigravityACP) prompt(ctx context.Context, c *acpConn, s *acpSession, 
 		return acp.PromptResponse{}, errors.New("Antigravity ACP cancelled the prompt")
 	}
 	return result, nil
+}
+
+// promptTraced is prompt with protocol accounting and strict effort locking.
+// It selects and confirms the thought level before sending, records one
+// redacted attempt per prompt, and never degrades effort in strict mode.
+func (a *AntigravityACP) promptTraced(ctx context.Context, c *acpConn, s *acpSession, prompt acpPiece, level acp.SessionConfigValueId, onUpdate func(acp.SessionUpdate), opt promptTraceOptions) (acp.PromptResponse, promptAck, error) {
+	req := opt.req
+	strict := acpStrict(req)
+	requested := acpRequestedEffort(req)
+	if strict {
+		if requested == "" {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonMissingEffort, protocol.StageValidation, false, 400, "invalid_request_error",
+				"strict mode requires an explicit effort for every Antigravity ACP prompt; no prompt was sent")
+		}
+		if !acpStrictEffortMatches(requested, level) || (requested == "max" && !strings.EqualFold(string(level), "xhigh")) {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageValidation, false, 400, "invalid_request_error",
+				fmt.Sprintf("strict mode cannot send effort %q at thought level %q", requested, level))
+		}
+		if req.EffortApproximate {
+			key := requested
+			if strings.HasPrefix(key, "budget_tokens") {
+				key = "budget_tokens"
+			}
+			if !req.Approvals.AllowsEffort(key) {
+				return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortApproximationDenied, protocol.StageValidation, false, 400, "invalid_request_error",
+					fmt.Sprintf("strict mode cannot send approximate effort %q without approval", requested))
+			}
+		}
+		if level == "" {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageValidation, false, 400, "invalid_request_error",
+				fmt.Sprintf("strict mode cannot honor effort %q without an explicit thought level", requested))
+		}
+		if !offersConfigValue(s.options, acpThoughtLevel, level) {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageValidation, false, 400, "invalid_request_error",
+				fmt.Sprintf("strict mode cannot honor effort %q: model %q does not offer thought level %q", requested, s.model, level))
+		}
+	}
+	setAttempted := false
+	selectedOK := false
+	if level != "" && level != s.level && offersConfigValue(s.options, acpThoughtLevel, level) {
+		setAttempted = true
+		selection, err := c.conn.SetSessionConfigOption(ctx, acp.SetSessionConfigOptionRequest{ValueId: &acp.SetSessionConfigOptionValueId{
+			SessionId: s.id, ConfigId: acpThoughtLevel, Value: level,
+		}})
+		if err != nil {
+			if strict {
+				cause := a.promptRPCError(ctx, c, s.model, "select Antigravity thought level "+string(level), err)
+				perr := protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, 502, "api_error",
+					fmt.Sprintf("failed to select effort %q before generation: %v", requested, err))
+				perr.Cause = cause
+				return acp.PromptResponse{}, promptAck{}, perr
+			}
+			if opt.degradeAllowed == nil || *opt.degradeAllowed {
+				if opt.degradeAllowed != nil {
+					*opt.degradeAllowed = false
+				}
+				if req.Trace != nil {
+					req.Trace.AddDiagnostic(protocol.Diagnostic{
+						Code: protocol.ReasonEffortDegraded, Stage: protocol.StageUpstream,
+						Message:  fmt.Sprintf("could not apply requested effort %q; continuing at session effort %q (single pre-output degradation)", requested, acpSentEffortLabel(s.level, s.level != "")),
+						Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded,
+					})
+				}
+				acpLogger.Warn("Antigravity could not select thought level; continuing with the session's current effort", "level", level, "error", err)
+			}
+			// Compat keeps the old best-effort behavior after one reported degradation.
+		} else {
+			ackLevel := currentConfigValue(selection.ConfigOptions, acpThoughtLevel)
+			if strict {
+				if ackLevel == "" {
+					return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, 502, "api_error",
+						fmt.Sprintf("upstream did not confirm effort %q: session/set_config_option returned no thought_level value", requested))
+				}
+				if ackLevel != level {
+					return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, 502, "api_error",
+						fmt.Sprintf("upstream acknowledged effort %q instead of requested %q", ackLevel, requested))
+				}
+				s.level = level
+				s.levelAck = ackLevel
+			} else if ackLevel != "" && ackLevel != level {
+				if req.Trace != nil {
+					req.Trace.AddDiagnostic(protocol.Diagnostic{
+						Code: protocol.ReasonEffortDegraded, Stage: protocol.StageUpstream,
+						Message:  fmt.Sprintf("upstream acknowledged thought level %q instead of requested effort %q; compat mode continued with the acknowledged level", ackLevel, requested),
+						Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded,
+					})
+				}
+				acpLogger.Warn("Antigravity acknowledged a different thought level than requested", "requested", level, "acknowledged", ackLevel)
+				// Track the acknowledged value so later prompts know the session's
+				// actual level and attempt to restore the requested one.
+				s.level = ackLevel
+				s.levelAck = ackLevel
+			} else {
+				s.level = level
+				s.levelAck = ackLevel
+			}
+			selectedOK = true
+		}
+	} else if level != "" && !offersConfigValue(s.options, acpThoughtLevel, level) {
+		if strict {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageValidation, false, 400, "invalid_request_error",
+				fmt.Sprintf("strict mode cannot honor effort %q: model %q does not offer thought level %q", requested, s.model, level))
+		}
+		if req.Trace != nil {
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: protocol.ReasonEffortDegraded, Stage: protocol.StageValidation,
+				Message:  fmt.Sprintf("requested effort %q is not offered by model %q; upstream uses session effort %q", requested, s.model, acpSentEffortLabel(s.level, s.level != "")),
+				Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded,
+			})
+		}
+	}
+	if strict {
+		if err := acpCheckSelectionAck(req.Trace, s); err != nil {
+			return acp.PromptResponse{}, promptAck{}, err
+		}
+		confirm := s.levelAck
+		if confirm == "" && !setAttempted {
+			confirm = currentConfigValue(s.options, acpThoughtLevel)
+		}
+		if confirm == "" {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, 502, "api_error",
+				fmt.Sprintf("strict mode could not confirm effort %q: no upstream acknowledgement", requested))
+		}
+		if confirm != level {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, 502, "api_error",
+				fmt.Sprintf("strict mode effort %q was not confirmed: upstream reports %q", requested, confirm))
+		}
+		if s.level != level {
+			return acp.PromptResponse{}, promptAck{}, protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, 502, "api_error",
+				fmt.Sprintf("strict mode effort %q was not selected on the session", requested))
+		}
+	}
+	ackEffort := acpEffortValue(s.levelAck)
+	if ackEffort == "" {
+		ackEffort = acpEffortValue(currentConfigValue(s.options, acpThoughtLevel))
+	}
+	ack := promptAck{model: s.modelAck, effort: ackEffort}
+	sentEffort := acpSentEffortLabel(level, level != "")
+	if level == "" || (setAttempted && !selectedOK) {
+		sentEffort = acpSentEffortLabel(s.level, s.level != "")
+	}
+	ack.sentEffort = sentEffort
+	attemptID, finish := acpRecordPromptAttempt(s, opt, level, level != "", ack, nil)
+	ack.AttemptID = attemptID
+
+	var watch errorLineWatch
+	c.subscribe(s.id, func(update acp.SessionUpdate) {
+		s.recordToolUpdate(update)
+		if chunk := update.AgentMessageChunk; chunk != nil && chunk.Content.Text != nil {
+			watch.feed(chunk.Content.Text.Text)
+		}
+		onUpdate(update)
+	})
+	defer c.unsubscribe(s.id)
+	blocks := append([]acp.ContentBlock{acp.TextBlock(prompt.text)}, prompt.images...)
+	result, err := c.conn.Prompt(ctx, acp.PromptRequest{SessionId: s.id, Prompt: blocks})
+	if err == nil && result.StopReason != acp.StopReasonCancelled {
+		if guardErr := a.checkGuard(c, s); guardErr != nil {
+			finish(nil, guardErr)
+			return acp.PromptResponse{}, ack, guardErr
+		}
+		if answerErr := agyAnswerError(watch.text(), s.model); answerErr != nil {
+			finish(nil, answerErr)
+			return acp.PromptResponse{}, ack, answerErr
+		}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), acpCloseTimeout)
+			_ = c.conn.Cancel(cancelCtx, acp.CancelNotification{SessionId: s.id})
+			cancel()
+		}
+		wrapped := a.promptRPCError(ctx, c, s.model, "Antigravity ACP prompt", err)
+		finish(nil, wrapped)
+		return acp.PromptResponse{}, ack, wrapped
+	}
+	if result.StopReason == acp.StopReasonCancelled {
+		cancelErr := errors.New("Antigravity ACP cancelled the prompt")
+		finish(nil, cancelErr)
+		return acp.PromptResponse{}, ack, cancelErr
+	}
+	finish(&result, nil)
+	return result, ack, nil
 }
 
 // errorLineWatch keeps a prompt's answer text only while it can still be agy's error line (see agyErrorAnswer), so ordinary answers are not copied. Chunks arrive on the SDK's notification goroutine; text is read after Prompt returns.
@@ -2175,7 +2729,8 @@ func (q *chunkQueue[T]) drain() []T {
 
 // acpChunk is one streamed piece of the answer, of the reasoning before it, or a reset signal clearing buffered unstreamed text before retrying a stale session.
 type acpChunk struct {
-	thought bool
-	reset   bool
-	text    string
+	thought  bool
+	reset    bool
+	text     string
+	reserved int64
 }

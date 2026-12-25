@@ -10,21 +10,52 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/genai"
 
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
 const DefaultModel = "gemini-4-neon"
 
+// defaultThinkingRejectTTL bounds how long a rejected thinking configuration
+// is remembered. Expiry gives the capability evidence a refresh window.
+const defaultThinkingRejectTTL = 10 * time.Minute
+
+type thinkingRejectKey struct {
+	Model           string
+	Level           genai.ThinkingLevel
+	IncludeThoughts bool
+	Capability      string
+}
+
 // Gemini is the upstream backend. Credentials are resolved by genai from the standard environment: GEMINI_API_KEY / GOOGLE_API_KEY for the Gemini Developer API, or GOOGLE_GENAI_USE_VERTEXAI=true with GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION and Application Default Credentials for Vertex AI.
 type Gemini struct {
 	client *genai.Client
 	Model  string
-	// thinkingLevelRejected records that Model answered a thinking level with HTTP 400, so later requests on this backend stop sending one.
+	// thinkingLevelRejected records that Model answered a thinking level with HTTP 400, kept for diagnostics/tests. Per-request decisions use the keyed cache below so one effort rejection never poisons another level or model.
 	thinkingLevelRejected atomic.Bool
+	// rejectMu guards rejections, keyed by backend/model/level/thought-summary/capability version with an expiry.
+	rejectMu     sync.Mutex
+	rejections   map[thinkingRejectKey]time.Time
+	capabilityID string
+	now          func() time.Time
+}
+
+// ProtocolCapabilities declares how this direct Gemini path carries request constraints.
+func (g *Gemini) ProtocolCapabilities() protocol.CapabilityTable {
+	return protocol.CapabilityTable{
+		protocol.ConstraintMaxTokens:        {Level: protocol.SupportNative, Note: "generationConfig.maxOutputTokens"},
+		protocol.ConstraintStopSequences:    {Level: protocol.SupportNative, Note: "generationConfig.stopSequences"},
+		protocol.ConstraintSampling:         {Level: protocol.SupportNative, Note: "temperature, topP and topK are forwarded"},
+		protocol.ConstraintStructuredOutput: {Level: protocol.SupportUnsupported, Note: "output_config.format is not translated to a Gemini responseSchema"},
+		protocol.ConstraintParallelToolUse:  {Level: protocol.SupportUnsupported, Note: "Gemini generationConfig cannot disable parallel tool calls"},
+		protocol.ConstraintSearchDomains:    {Level: protocol.SupportUnsupported, Note: "the direct Gemini path does not run server-side web search"},
+	}
 }
 
 // NewGeminiFromEnv builds the backend from the process environment. GEMINI_BASE_URL overrides the API host; earlier NeoSwitch versions expected the version path in it, so a trailing /v1beta or /v1 is stripped because genai appends the version itself.
@@ -55,7 +86,191 @@ func NewGeminiFromEnv(ctx context.Context) (*Gemini, error) {
 	if model == "" {
 		model = DefaultModel
 	}
-	return &Gemini{client: client, Model: model}, nil
+	g := &Gemini{client: client, Model: model}
+	g.capabilityID = g.BackendName() + ":" + config.HTTPOptions.APIVersion
+	return g, nil
+}
+
+func (g *Gemini) nowTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *Gemini) rejectionTTL() time.Duration {
+	return parseRejectTTL(os.Getenv("NEOSWITCH_THINKING_REJECT_TTL"), defaultThinkingRejectTTL)
+}
+
+func (g *Gemini) rejectionKey(req translate.Request) thinkingRejectKey {
+	capability := g.capabilityID
+	if capability == "" {
+		backend := "gemini-direct"
+		if g.client != nil {
+			backend = g.BackendName()
+		}
+		capability = backend + ":direct"
+	}
+	return thinkingRejectKey{Model: g.Model, Level: req.ThinkingLevel, IncludeThoughts: req.IncludeThoughts, Capability: capability}
+}
+
+// thinkingRejected reports whether the exact backend/model/level/thought/capability
+// combination is still inside its rejection window.
+func (g *Gemini) thinkingRejected(key thinkingRejectKey) bool {
+	g.rejectMu.Lock()
+	defer g.rejectMu.Unlock()
+	if len(g.rejections) == 0 {
+		return false
+	}
+	now := g.nowTime()
+	ttl := g.rejectionTTL()
+	for k, until := range g.rejections {
+		if !now.Before(until) {
+			delete(g.rejections, k)
+		}
+	}
+	until, ok := g.rejections[key]
+	if !ok {
+		return false
+	}
+	if ttl <= 0 || !now.Before(until) {
+		delete(g.rejections, key)
+		return false
+	}
+	return true
+}
+
+func (g *Gemini) rememberRejection(key thinkingRejectKey) {
+	ttl := g.rejectionTTL()
+	if ttl <= 0 {
+		return
+	}
+	g.rejectMu.Lock()
+	defer g.rejectMu.Unlock()
+	if g.rejections == nil {
+		g.rejections = map[thinkingRejectKey]time.Time{}
+	}
+	g.rejections[key] = g.nowTime().Add(ttl)
+}
+
+// InvalidateThinkingRejections clears cached rejection evidence, for example
+// after the user changes the model configuration. The next request probes the
+// upstream capability again.
+func (g *Gemini) InvalidateThinkingRejections() {
+	g.rejectMu.Lock()
+	clear(g.rejections)
+	g.rejectMu.Unlock()
+	g.thinkingLevelRejected.Store(false)
+}
+
+func (g *Gemini) effortUnavailable(req translate.Request, detail string) error {
+	message := fmt.Sprintf("strict mode requested effort %q but this model rejected the thinking configuration (%s); no compatible fallback is allowed", req.RequestedEffort, detail)
+	if req.Trace != nil {
+		req.Trace.AddDiagnostic(protocol.Diagnostic{Code: protocol.ReasonEffortUnavailable, Stage: protocol.StageUpstream, Message: message, Severity: "error", ReasonCode: protocol.ReasonEffortUnavailable, Retryable: boolValue(false)})
+	}
+	return protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageUpstream, false, http.StatusBadRequest, "invalid_request_error", message)
+}
+
+func (g *Gemini) degradedDiagnostic(req translate.Request, message string) {
+	if req.Trace != nil {
+		req.Trace.AddDiagnostic(protocol.Diagnostic{Code: protocol.ReasonEffortDegraded, Stage: protocol.StageUpstream, Message: message, Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded, Retryable: boolValue(false)})
+	}
+}
+
+// compatEffortDiagnostic records how a compatibility-mode request's effort was
+// mapped when it is not an exact native level: unknown values are dropped and
+// max/budget_tokens are approximate. Strict mode was already validated before
+// the provider call and never records a degradation.
+func (g *Gemini) compatEffortDiagnostic(req translate.Request) {
+	if req.Mode == protocol.ModeStrict || req.RequestedEffort == "" || req.Trace == nil {
+		return
+	}
+	message := ""
+	switch {
+	case req.ThinkingLevel == "":
+		message = fmt.Sprintf("requested effort %q is unknown to NeoSwitch and has no Gemini thinking level; the request was sent without a thinking level (compatibility mode)", req.RequestedEffort)
+	case req.EffortApproximate:
+		message = fmt.Sprintf("requested effort %q was mapped approximately to Gemini thinking level %q (compatibility mode)", req.RequestedEffort, strings.ToLower(string(req.ThinkingLevel)))
+	}
+	if message != "" {
+		req.Trace.AddDiagnostic(protocol.Diagnostic{Code: protocol.ReasonEffortDegraded, Stage: protocol.StageValidation, Message: message, Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded, Retryable: boolValue(false)})
+	}
+}
+
+func boolValue(v bool) *bool { return &v }
+
+func sentEffortLabel(req translate.Request, leveled bool) string {
+	if !leveled {
+		return "default"
+	}
+	if req.ThinkingLevel != "" {
+		return strings.ToLower(string(req.ThinkingLevel))
+	}
+	return "default"
+}
+
+func normalizeReportedModel(model string) string {
+	model = strings.TrimSpace(model)
+	model = strings.TrimPrefix(model, "models/")
+	return model
+}
+
+// applyResponseEvidence records model reporting, termination and usage on an
+// attempt, and flags a reported-model mismatch for caller-visible diagnostics.
+func applyResponseEvidence(req translate.Request, selected string, update func(func(*protocol.AttemptRecord)), resp *genai.GenerateContentResponse, usage *genai.GenerateContentResponseUsageMetadata, termination string) {
+	reported := ""
+	if resp != nil {
+		reported = normalizeReportedModel(resp.ModelVersion)
+		if usage == nil {
+			usage = resp.UsageMetadata
+		}
+		if termination == "" {
+			termination = genaiResponseTermination(resp)
+		}
+	}
+	applyResponseEvidenceValues(req, selected, update, reported, termination, usage)
+}
+
+// applyResponseEvidenceValues is the streaming-capable form of
+// applyResponseEvidence: reported model and termination arrive across chunks.
+func applyResponseEvidenceValues(req translate.Request, selected string, update func(func(*protocol.AttemptRecord)), reported, termination string, usage *genai.GenerateContentResponseUsageMetadata) {
+	reported = normalizeReportedModel(reported)
+	source := protocol.Unknown
+	if usage != nil {
+		source = "upstream"
+	}
+	recorded := genaiUsageRecord(usage, source)
+	update(func(a *protocol.AttemptRecord) {
+		if reported != "" {
+			a.ReportedModel = reported
+			if a.ModelEvidenceSource == "" || a.ModelEvidenceSource == "none" || a.ModelEvidenceSource == "provider_request" {
+				a.ModelEvidenceSource = "provider_request+upstream_response"
+			}
+		}
+		if termination != "" {
+			a.Termination = termination
+		}
+		if recorded != nil {
+			a.Usage = recorded
+			if recorded.Source != "" {
+				a.UsageSource = recorded.Source
+			} else {
+				a.UsageSource = source
+			}
+		}
+	})
+	if d := modelMismatchDiagnostic(selected, reported); d != nil && req.Trace != nil {
+		req.Trace.AddDiagnostic(*d)
+	}
+}
+
+func markAttemptError(update func(func(*protocol.AttemptRecord)), err error) {
+	update(func(a *protocol.AttemptRecord) {
+		a.Termination = "error"
+		a.ReasonCode = classifyAttemptError(err)
+		a.Usage = protocol.NormalizeUsage(0, 0, 0, false, false, false, protocol.Unknown)
+		a.UsageSource = protocol.Unknown
+	})
 }
 
 // usesVertex mirrors genai's backend selection from the environment (GOOGLE_GENAI_USE_ENTERPRISE takes precedence over GOOGLE_GENAI_USE_VERTEXAI).
@@ -75,41 +290,206 @@ func (g *Gemini) BackendName() string {
 	return "Gemini Developer API"
 }
 
-// Generate sends the request with its thinking level. If the model rejects the level, the request is sent once more without it.
+// Generate sends the request with its thinking level. In compatibility mode a model rejection of the level is retried once without it. In strict mode a rejected or known-unavailable level fails with effort_unavailable and no fallback runs.
 func (g *Gemini) Generate(ctx context.Context, req translate.Request) (*genai.GenerateContentResponse, error) {
 	req = identified(req)
-	config, leveled := g.generateConfig(req)
-	resp, err := g.client.Models.GenerateContent(ctx, g.Model, req.Contents, config)
-	if leveled && g.rejectedThinkingLevel(err) {
-		return g.client.Models.GenerateContent(ctx, g.Model, req.Contents, req.Config)
+	strict := req.Mode == protocol.ModeStrict
+	g.compatEffortDiagnostic(req)
+	key := g.rejectionKey(req)
+	wantThinking := req.ThinkingLevel != "" || req.IncludeThoughts
+	config, leveled := req.Config, false
+	if wantThinking {
+		if g.thinkingRejected(key) {
+			message := fmt.Sprintf("requested effort %q is marked rejected for model %s; thinking configuration was omitted", req.RequestedEffort, g.Model)
+			if strict {
+				return nil, g.effortUnavailable(req, "rejected earlier for this model and level")
+			}
+			g.degradedDiagnostic(req, message+" (compatibility mode)")
+		} else {
+			config, leveled = g.thinkingConfig(req)
+		}
 	}
-	return resp, err
+	attemptID, update := recordProviderAttempt(req, g.BackendName(), "", "", "", g.Model, sentEffortLabel(req, leveled))
+	_ = attemptID
+	resp, err := g.client.Models.GenerateContent(ctx, g.Model, req.Contents, config)
+	if err != nil {
+		markAttemptError(update, err)
+		if leveled && g.rejectedThinkingLevel(err, key) {
+			g.rememberRejection(key)
+			update(func(a *protocol.AttemptRecord) {
+				a.Termination = "rejected"
+				a.ReasonCode = protocol.ReasonEffortUnavailable
+			})
+			if strict {
+				return nil, g.effortUnavailable(req, "upstream rejected the requested level")
+			}
+			g.degradedDiagnostic(req, fmt.Sprintf("upstream rejected effort %q; retried once without thinking configuration (compatibility mode)", req.RequestedEffort))
+			_, fallbackUpdate := recordProviderAttempt(req, g.BackendName(), "", "effort_rejected", "", g.Model, "default")
+			resp, err = g.client.Models.GenerateContent(ctx, g.Model, req.Contents, req.Config)
+			if err != nil {
+				markAttemptError(fallbackUpdate, err)
+				return resp, err
+			}
+			applyResponseEvidence(req, g.Model, fallbackUpdate, resp, nil, "")
+			return resp, nil
+		}
+		return resp, err
+	}
+	applyResponseEvidence(req, g.Model, update, resp, nil, "")
+	return resp, nil
 }
 
-// Stream sends the request with its thinking level. If the model rejects the level before the first chunk, the request is sent once more without it; an error after a chunk was yielded is passed through, because the caller has already forwarded output.
+// Stream sends the request with its thinking level. If the model rejects the level before the first chunk, compatibility mode requests it once more without it; strict mode reports effort_unavailable. An error after a chunk was yielded is passed through, because the caller has already forwarded output.
 func (g *Gemini) Stream(ctx context.Context, req translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
 	req = identified(req)
 	return func(yield func(*genai.GenerateContentResponse, error) bool) {
-		config, leveled := g.generateConfig(req)
-		retry := false
+		strict := req.Mode == protocol.ModeStrict
+		g.compatEffortDiagnostic(req)
+		key := g.rejectionKey(req)
+		wantThinking := req.ThinkingLevel != "" || req.IncludeThoughts
+		config, leveled := req.Config, false
+		if wantThinking {
+			if g.thinkingRejected(key) {
+				message := fmt.Sprintf("requested effort %q is marked rejected for model %s; thinking configuration was omitted", req.RequestedEffort, g.Model)
+				if strict {
+					yield(nil, g.effortUnavailable(req, "rejected earlier for this model and level"))
+					return
+				}
+				g.degradedDiagnostic(req, message+" (compatibility mode)")
+			} else {
+				config, leveled = g.thinkingConfig(req)
+			}
+		}
+		_, update := recordProviderAttempt(req, g.BackendName(), "", "", "", g.Model, sentEffortLabel(req, leveled))
+		var (
+			usage       *genai.GenerateContentResponseUsageMetadata
+			termination string
+			reported    string
+			chunks      int
+		)
 		for resp, err := range g.client.Models.GenerateContentStream(ctx, g.Model, req.Contents, config) {
-			if leveled && g.rejectedThinkingLevel(err) {
-				retry = true
-				break
+			if err != nil {
+				if leveled && chunks == 0 && g.rejectedThinkingLevel(err, key) {
+					g.rememberRejection(key)
+					update(func(a *protocol.AttemptRecord) {
+						a.Termination = "rejected"
+						a.ReasonCode = protocol.ReasonEffortUnavailable
+					})
+					if strict {
+						yield(nil, g.effortUnavailable(req, "upstream rejected the requested level"))
+						return
+					}
+					g.degradedDiagnostic(req, fmt.Sprintf("upstream rejected effort %q; retried once without thinking configuration (compatibility mode)", req.RequestedEffort))
+					_, fallbackUpdate := recordProviderAttempt(req, g.BackendName(), "", "effort_rejected", "", g.Model, "default")
+					var (
+						fbUsage    *genai.GenerateContentResponseUsageMetadata
+						fbTerm     string
+						fbReported string
+					)
+					for resp2, err2 := range g.client.Models.GenerateContentStream(ctx, g.Model, req.Contents, req.Config) {
+						if err2 != nil {
+							markAttemptError(fallbackUpdate, err2)
+							yield(nil, err2)
+							return
+						}
+						if resp2 != nil && resp2.UsageMetadata != nil {
+							fbUsage = resp2.UsageMetadata
+						}
+						if resp2 != nil {
+							if m := normalizeReportedModel(resp2.ModelVersion); m != "" {
+								fbReported = m
+							}
+						}
+						if t := genaiResponseTermination(resp2); t != "" {
+							fbTerm = t
+						}
+						if !yield(resp2, nil) {
+							applyResponseEvidenceValues(req, g.Model, fallbackUpdate, fbReported, fbTerm, fbUsage)
+							fallbackUpdate(func(a *protocol.AttemptRecord) {
+								a.Termination = "cancelled"
+								a.ReasonCode = protocol.ReasonUpstreamCancelled
+							})
+							return
+						}
+					}
+					if strict && fbTerm == "" {
+						missing := protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, 502, "api_error", "strict mode requires an explicit upstream terminal state; the stream ended without one")
+						applyResponseEvidenceValues(req, g.Model, fallbackUpdate, fbReported, "", fbUsage)
+						fallbackUpdate(func(a *protocol.AttemptRecord) {
+							a.Termination = "missing_terminal"
+							a.ReasonCode = protocol.ReasonMissingTerminal
+						})
+						yield(nil, missing)
+						return
+					}
+					applyResponseEvidenceValues(req, g.Model, fallbackUpdate, fbReported, fbTerm, fbUsage)
+					return
+				}
+				markAttemptError(update, err)
+				yield(nil, err)
+				return
 			}
 			leveled = false
-			if !yield(resp, err) {
+			chunks++
+			if resp != nil && resp.UsageMetadata != nil {
+				usage = resp.UsageMetadata
+			}
+			if resp != nil {
+				if m := normalizeReportedModel(resp.ModelVersion); m != "" {
+					reported = m
+				}
+			}
+			if t := genaiResponseTermination(resp); t != "" {
+				termination = t
+			}
+			if !yield(resp, nil) {
+				applyResponseEvidenceValues(req, g.Model, update, reported, termination, usage)
+				update(func(a *protocol.AttemptRecord) {
+					a.Termination = "cancelled"
+					a.ReasonCode = protocol.ReasonUpstreamCancelled
+				})
 				return
 			}
 		}
-		if !retry {
+		if strict && termination == "" {
+			missing := protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, 502, "api_error", "strict mode requires an explicit upstream terminal state; the stream ended without one")
+			update(func(a *protocol.AttemptRecord) {
+				a.Termination = "missing_terminal"
+				a.ReasonCode = protocol.ReasonMissingTerminal
+			})
+			applyResponseEvidenceNoTerm(req, g.Model, update, reported, usage)
+			yield(nil, missing)
 			return
 		}
-		for resp, err := range g.client.Models.GenerateContentStream(ctx, g.Model, req.Contents, req.Config) {
-			if !yield(resp, err) {
-				return
+		applyResponseEvidenceValues(req, g.Model, update, reported, termination, usage)
+	}
+}
+
+// applyResponseEvidenceNoTerm records usage and model reporting without
+// inventing a terminal state.
+func applyResponseEvidenceNoTerm(req translate.Request, selected string, update func(func(*protocol.AttemptRecord)), reported string, usage *genai.GenerateContentResponseUsageMetadata) {
+	reported = normalizeReportedModel(reported)
+	source := protocol.Unknown
+	if usage != nil {
+		source = "upstream"
+	}
+	recorded := genaiUsageRecord(usage, source)
+	update(func(a *protocol.AttemptRecord) {
+		if reported != "" {
+			a.ReportedModel = reported
+			if a.ModelEvidenceSource == "" || a.ModelEvidenceSource == "none" || a.ModelEvidenceSource == "provider_request" {
+				a.ModelEvidenceSource = "provider_request+upstream_response"
 			}
 		}
+		a.Usage = recorded
+		if recorded != nil && recorded.Source != "" {
+			a.UsageSource = recorded.Source
+		} else {
+			a.UsageSource = source
+		}
+	})
+	if d := modelMismatchDiagnostic(selected, reported); d != nil && req.Trace != nil {
+		req.Trace.AddDiagnostic(*d)
 	}
 }
 
@@ -132,10 +512,10 @@ func identified(req translate.Request) translate.Request {
 	return req
 }
 
-// generateConfig returns the config to send and whether it carries thinking settings. The settings are applied on a copy so the shared request config is never modified. They are left out when neither thinking level nor thought summaries are requested, or when this model has already rejected thinking configuration. The per-level support of each model was not verified against the live API, which is why a rejection drops the thinking configuration instead of failing the request.
-func (g *Gemini) generateConfig(req translate.Request) (*genai.GenerateContentConfig, bool) {
-	wantLevel := req.ThinkingLevel != "" && !g.thinkingLevelRejected.Load()
-	wantThoughts := req.IncludeThoughts && !g.thinkingLevelRejected.Load()
+// thinkingConfig returns a copy of the request config carrying the requested thinking level and/or thought summaries, and whether any thinking setting was applied. The shared request config is never modified.
+func (g *Gemini) thinkingConfig(req translate.Request) (*genai.GenerateContentConfig, bool) {
+	wantLevel := req.ThinkingLevel != ""
+	wantThoughts := req.IncludeThoughts
 	if !wantLevel && !wantThoughts {
 		return req.Config, false
 	}
@@ -157,8 +537,16 @@ func (g *Gemini) generateConfig(req translate.Request) (*genai.GenerateContentCo
 	return &config, true
 }
 
-// rejectedThinkingLevel reports whether err is Gemini refusing the thinking configuration (HTTP 400 naming thinking), and if so remembers that the model does not accept a thinking level.
-func (g *Gemini) rejectedThinkingLevel(err error) bool {
+// generateConfig preserves the legacy helper (without a thinking level) for callers and tests that only toggle thought summaries. Instance-wide rejection is no longer consulted by the request path; it only reflects whether any rejection was observed.
+func (g *Gemini) generateConfig(req translate.Request) (*genai.GenerateContentConfig, bool) {
+	if g.thinkingLevelRejected.Load() {
+		return req.Config, false
+	}
+	return g.thinkingConfig(translate.Request{Config: req.Config, IncludeThoughts: req.IncludeThoughts})
+}
+
+// rejectedThinkingLevel reports whether err is Gemini refusing the thinking configuration (HTTP 400 naming thinking). The aggregate flag is kept for diagnostics; isolation by model/level lives in the keyed rejection cache.
+func (g *Gemini) rejectedThinkingLevel(err error, _ thinkingRejectKey) bool {
 	var apiErr genai.APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest || !strings.Contains(strings.ToLower(apiErr.Message), "thinking") {
 		return false

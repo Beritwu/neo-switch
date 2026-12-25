@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -107,6 +108,42 @@ const (
 //
 // Every mode refuses a prompt longer than the 192,000 bytes agy reads.
 func runFakeACP(mode string) {
+	strictMode := strings.HasPrefix(mode, "strict-")
+	behavior := mode
+	if strictMode {
+		// strict-* modes exercise the strict protocol path with the same
+		// scripted behavior as the corresponding compat mode.
+		behavior = strings.TrimPrefix(mode, "strict-")
+	}
+	tFullThoughts := []any{
+		map[string]string{"value": "low", "name": "Low"},
+		map[string]string{"value": "medium", "name": "Medium"},
+		map[string]string{"value": "high", "name": "High"},
+		map[string]string{"value": "xhigh", "name": "XHigh"},
+	}
+	tLowHighThoughts := []any{
+		map[string]string{"value": "low", "name": "Low"},
+		map[string]string{"value": "high", "name": "High"},
+	}
+	thoughtChoices := func() []any {
+		switch behavior {
+		case "effort", "effort-history", "tool-malformed-reuse", "effort-no-offer":
+			return tLowHighThoughts
+		default:
+			return tFullThoughts
+		}
+	}
+	modelChoices := func() []any {
+		modelList := fakeModels
+		if raw := strings.TrimSpace(os.Getenv("FAKE_ACP_MODELS")); raw != "" {
+			modelList = strings.Split(raw, ",")
+		}
+		var choices []any
+		for _, model := range modelList {
+			choices = append(choices, map[string]string{"value": model, "name": model})
+		}
+		return choices
+	}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 64<<10), 32<<20)
 	out := json.NewEncoder(os.Stdout)
@@ -115,10 +152,12 @@ func runFakeACP(mode string) {
 		_ = out.Encode(msg)
 	}
 	type prompt struct {
-		id      json.RawMessage
-		sid     string
-		thought string
-		answer  string
+		id       json.RawMessage
+		sid      string
+		thought  string
+		answer   string
+		stop     string
+		omitStop bool
 	}
 	var (
 		sessions   int
@@ -132,6 +171,8 @@ func runFakeACP(mode string) {
 		sessionPrompts = map[string]int{}
 		// models is the model each session selected.
 		models = map[string]string{}
+		// effortHistory accumulates thought levels for the effort-history fake.
+		effortHistory = map[string]string{}
 		// systemPrompts records _meta.antigravity.systemPrompt.append sent on session/new or session/fork.
 		systemPrompts = map[string]string{}
 		// forkParents maps a forked session ID to the source session ID passed to session/fork.
@@ -169,24 +210,32 @@ func runFakeACP(mode string) {
 	}
 	answer := func(p prompt) {
 		stop := "end_turn"
-		if mode == "refusal" {
+		switch behavior {
+		case "refusal":
 			stop = "refusal"
-		} else if mode == "text-stray-quotes-max-tokens" {
+		case "text-stray-quotes-max-tokens":
 			stop = "max_tokens"
+		}
+		if p.stop != "" {
+			stop = p.stop
 		}
 		if p.thought != "" {
 			for _, part := range strings.Split(p.thought, "|") {
 				update(p.sid, "agent_thought_chunk", part)
 			}
 		}
-		if mode == "system-prompt-append" || len(p.answer) > 512 {
+		if behavior == "system-prompt-append" || len(p.answer) > 512 {
 			update(p.sid, "agent_message_chunk", p.answer)
 		} else {
 			for _, r := range p.answer {
 				update(p.sid, "agent_message_chunk", string(r))
 			}
 		}
-		send(map[string]any{"id": p.id, "result": map[string]any{"stopReason": stop, "usage": usage}})
+		result := map[string]any{"usage": usage}
+		if !p.omitStop {
+			result["stopReason"] = stop
+		}
+		send(map[string]any{"id": p.id, "result": result})
 	}
 	for in.Scan() {
 		var msg struct {
@@ -246,7 +295,7 @@ func runFakeACP(mode string) {
 			}
 			answer(p)
 		case "initialize":
-			switch mode {
+			switch behavior {
 			case "init-hang":
 				continue
 			case "init-exit":
@@ -254,14 +303,14 @@ func runFakeACP(mode string) {
 			}
 			methods := []any{map[string]any{"id": "oauth-personal", "name": "Log in with Google"}}
 			// Like agy, the fake offers sign-in by code only to clients that can run it.
-			if params.ClientCapabilities.Auth.Terminal && mode != "no-terminal-sign-in" {
+			if params.ClientCapabilities.Auth.Terminal && behavior != "no-terminal-sign-in" {
 				methods = append(methods, map[string]any{"id": "terminal-login", "name": "Log in from the terminal", "type": "terminal", "args": []string{"--login"}, "env": map[string]string{"FAKE_SIGN_IN_ENV": "set"}})
 			}
-			agentCaps := map[string]any{"promptCapabilities": map[string]bool{"image": mode != "no-image"}}
-			if mode == "system-prompt-append" || mode == "plain-prose-reuse" || mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
+			agentCaps := map[string]any{"promptCapabilities": map[string]bool{"image": behavior != "no-image"}}
+			if behavior == "system-prompt-append" || behavior == "plain-prose-reuse" || behavior == "fork-history" || behavior == "fork-fail" || behavior == "fork-error" {
 				agentCaps["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]bool{"append": true}}}
 			}
-			if mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
+			if behavior == "fork-history" || behavior == "fork-fail" || behavior == "fork-error" {
 				agentCaps["sessionCapabilities"] = map[string]any{"fork": map[string]any{}}
 			}
 			initResp := map[string]any{
@@ -278,12 +327,12 @@ func runFakeACP(mode string) {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -1, "message": "unexpected auth method " + params.MethodID}})
 				continue
 			}
-			if mode == "browser-wait" {
+			if behavior == "browser-wait" {
 				continue
 			}
 			reply(map[string]any{})
 		case "session/new":
-			if mode == "signed-out" {
+			if behavior == "signed-out" {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "Authentication required"}})
 				continue
 			}
@@ -292,7 +341,7 @@ func runFakeACP(mode string) {
 			systemPrompts[sid] = params.Meta.Antigravity.SystemPrompt.Append
 			result := map[string]any{"sessionId": sid}
 			var options []any
-			switch mode {
+			switch behavior {
 			case "no-models", "offline-empty-catalog":
 			case "grouped-models":
 				options = append(options, map[string]any{
@@ -313,17 +362,22 @@ func runFakeACP(mode string) {
 				}
 				options = append(options, map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": modelList[0], "options": choices})
 			}
-			if mode == "effort" || mode == "effort-history" || mode == "tool-malformed-reuse" {
+			if behavior == "effort" || behavior == "effort-history" || behavior == "tool-malformed-reuse" || behavior == "effort-no-offer" {
 				options = append(options, map[string]any{
 					"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high",
-					"options": []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}},
+					"options": thoughtChoices(),
+				})
+			} else if behavior != "no-models" && behavior != "offline-empty-catalog" && behavior != "grouped-models" && behavior != "model" && behavior != "model-ack-mismatch" {
+				options = append(options, map[string]any{
+					"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high",
+					"options": thoughtChoices(),
 				})
 			}
 			if options != nil {
 				result["configOptions"] = options
 			}
 			reply(result)
-			if mode == "system-prompt-append" {
+			if behavior == "system-prompt-append" {
 				// Like agy, advertise a new slash command after session/new so tests can verify rawContext hashing avoids spurious Turn-2 resends.
 				send(map[string]any{"method": "session/update", "params": map[string]any{
 					"sessionId": sid,
@@ -334,11 +388,11 @@ func runFakeACP(mode string) {
 				}})
 			}
 		case "session/fork":
-			if mode == "fork-fail" {
+			if behavior == "fork-fail" {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32002, "message": "source session not found"}})
 				continue
 			}
-			if mode == "fork-error" {
+			if behavior == "fork-error" {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32603, "message": "fork temporarily unavailable"}})
 				continue
 			}
@@ -350,15 +404,12 @@ func runFakeACP(mode string) {
 			if raw := strings.TrimSpace(os.Getenv("FAKE_ACP_MODELS")); raw != "" {
 				modelList = strings.Split(raw, ",")
 			}
-			var choices []any
-			for _, model := range modelList {
-				choices = append(choices, map[string]string{"value": model, "name": model})
-			}
+			forkModels := modelChoices()
 			reply(map[string]any{
 				"sessionId": sid,
 				"configOptions": []any{
-					map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": modelList[0], "options": choices},
-					map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high", "options": []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}}},
+					map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": modelList[0], "options": forkModels},
+					map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "high", "options": thoughtChoices()},
 				},
 			})
 		case "session/set_config_option":
@@ -369,25 +420,68 @@ func runFakeACP(mode string) {
 			}
 			_ = json.Unmarshal(msg.Params, &option)
 			if option.ConfigID == "thought_level" {
-				levels[option.SessionID] = option.Value
+				if behavior == "effort-set-fail" {
+					send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32603, "message": "thought level selection failed"}})
+					continue
+				}
+				ackValue := option.Value
+				if behavior == "effort-ack-mismatch" {
+					if option.Value != "low" {
+						ackValue = "low"
+					} else {
+						ackValue = "high"
+					}
+				}
+				levels[option.SessionID] = ackValue
+				currentModel := models[option.SessionID]
+				if currentModel == "" {
+					currentModel = modelChoices()[0].(map[string]string)["value"]
+				}
+				reply(map[string]any{"configOptions": []any{
+					map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": currentModel, "options": modelChoices()},
+					map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": ackValue, "options": thoughtChoices()},
+				}})
+				continue
 			}
 			if option.ConfigID == "model" {
-				if mode == "offline-empty-catalog" {
+				if behavior == "offline-empty-catalog" {
 					send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32602, "message": "Unknown model ID: " + option.Value}})
 					continue
 				}
-				if mode == "model" || mode == "fork-history" || mode == "fork-fail" || mode == "fork-error" {
+				if behavior == "model" {
 					models[option.SessionID] = option.Value
-				}
-				if mode == "model" {
 					// Like agy, the options after selecting a model are that model's: the flash model offers no high thought level.
 					choices := []any{map[string]string{"value": "low", "name": "Low"}, map[string]string{"value": "high", "name": "High"}}
 					if option.Value == "gemini-a-flash" {
 						choices = choices[:1]
 					}
-					reply(map[string]any{"configOptions": []any{map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "low", "options": choices}}})
+					reply(map[string]any{"configOptions": []any{
+						map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": option.Value, "options": modelChoices()},
+						map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": "low", "options": choices},
+					}})
 					continue
 				}
+				switch behavior {
+				case "model", "model-ack-mismatch", "fork-history", "fork-fail", "fork-error":
+					models[option.SessionID] = option.Value
+				}
+				ackModel := option.Value
+				if behavior == "model-ack-mismatch" {
+					if option.Value != fakeModels[0] {
+						ackModel = fakeModels[0]
+					} else {
+						ackModel = DefaultModel
+					}
+				}
+				currentLevel := levels[option.SessionID]
+				if currentLevel == "" {
+					currentLevel = "high"
+				}
+				reply(map[string]any{"configOptions": []any{
+					map[string]any{"type": "select", "id": "model", "name": "Model", "currentValue": ackModel, "options": modelChoices()},
+					map[string]any{"type": "select", "id": "thought_level", "name": "Thinking", "currentValue": currentLevel, "options": thoughtChoices()},
+				}})
+				continue
 			}
 			reply(map[string]any{})
 		case "session/close":
@@ -413,12 +507,29 @@ func runFakeACP(mode string) {
 			p := prompt{id: msg.ID, sid: params.SessionID, answer: string(summary)}
 			prompts++
 			sessionPrompts[p.sid]++
+			if logPath := os.Getenv("FAKE_ACP_PROMPT_LOG"); logPath != "" {
+				var timeline []string
+				for _, match := range fakePromptTimeline.FindAllStringSubmatch(text, -1) {
+					switch {
+					case match[1] != "":
+						timeline = append(timeline, "img:"+match[1])
+					case match[2] != "":
+						timeline = append(timeline, match[2]+":"+match[3])
+					case match[4] != "":
+						timeline = append(timeline, "omitted:"+strings.TrimSpace(match[4]))
+					}
+				}
+				if f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+					fmt.Fprintf(f, "%s %d %d %s\n", p.sid, sessionPrompts[p.sid], len(text), strings.Join(timeline, "|"))
+					f.Close()
+				}
+			}
 			// agy keeps only the first 192,000 bytes of a prompt; the fake refuses longer ones, so a test that sends one fails instead of losing the end silently.
 			if len(text) > 192_000 {
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32603, "message": "prompt over agy's limit"}})
 				continue
 			}
-			switch mode {
+			switch behavior {
 			case "auth-required":
 				send(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "Authentication required"}})
 				continue
@@ -436,20 +547,20 @@ func runFakeACP(mode string) {
 				continue
 			case "search", "search-twice", "search-none":
 				// agy reports each search as a tool call of kind search with its query; the answer lists the pages.
-				searches := map[string]int{"search": 1, "search-twice": 2}[mode]
+				searches := map[string]int{"search": 1, "search-twice": 2}[behavior]
 				for i := 1; i <= searches; i++ {
 					toolCall(p.sid, fmt.Sprintf("call%d", i), "search", map[string]string{"query": fmt.Sprintf("query %d", i)}, true)
 				}
 				p.answer = searchAnswerJSON
 			case "tool-guarded", "tool-unguarded":
 				// agy ran one of its own tools, with or without asking the tool guard first.
-				toolCall(p.sid, "call1", "read", map[string]string{"Path": "/etc/hosts"}, mode == "tool-guarded")
+				toolCall(p.sid, "call1", "read", map[string]string{"Path": "/etc/hosts"}, behavior == "tool-guarded")
 				p.answer = `{"text":"done"}`
 			case "tool-rejected", "tool-rejected-and-unguarded", "tool-rejected-then-running", "tool-failed":
 				if prompts == 1 {
 					for _, name := range []string{"Read", "Bash", "ToolSearch"} {
 						msg := fmt.Sprintf("unknown tool: %q \u2014 check spelling", name)
-						if mode == "tool-failed" {
+						if behavior == "tool-failed" {
 							msg = "tool execution failed"
 						}
 						send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": p.sid, "update": map[string]any{
@@ -458,10 +569,10 @@ func runFakeACP(mode string) {
 							"content": []any{map[string]any{"type": "content", "content": map[string]string{"type": "text", "text": msg}}},
 						}}})
 					}
-					if mode == "tool-rejected-and-unguarded" {
+					if behavior == "tool-rejected-and-unguarded" {
 						toolCall(p.sid, "native", "read", nil, false)
 					}
-					if mode == "tool-rejected-then-running" {
+					if behavior == "tool-rejected-then-running" {
 						send(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": p.sid, "update": map[string]any{
 							"sessionUpdate": "tool_call_update", "toolCallId": "call-Read", "status": "in_progress",
 						}}})
@@ -544,12 +655,12 @@ func runFakeACP(mode string) {
 				if level == "" {
 					level = "unset"
 				}
-				if prev := models[p.sid]; prev != "" {
-					models[p.sid] = prev + "," + level
+				if prev := effortHistory[p.sid]; prev != "" {
+					effortHistory[p.sid] = prev + "," + level
 				} else {
-					models[p.sid] = level
+					effortHistory[p.sid] = level
 				}
-				p.answer = `{"text":"` + models[p.sid] + `"}`
+				p.answer = `{"text":"` + effortHistory[p.sid] + `"}`
 			case "stream":
 				p.answer = streamEnvelope
 			case "tool":
@@ -558,12 +669,12 @@ func runFakeACP(mode string) {
 				p.answer = `{"text":"Checking.","tool_uses":[{"name":"Read","input":{"file_path":"a.go"}},{"name":"Read","input":{"file_path":"b.go"}}]}`
 			case "tool-after-prose", "tool-after-prose-twice":
 				p.answer = `Updating the item now.{"tool_use":{"name":"fixture_update","input":{"value":"first"}}}`
-				if mode == "tool-after-prose" && strings.Contains(text, "put a tool call after plain text") {
+				if behavior == "tool-after-prose" && strings.Contains(text, "put a tool call after plain text") {
 					p.answer = fmt.Sprintf(`{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				}
 			case "text-tool-after-prose", "text-tool-after-prose-twice":
 				p.answer = "Updating the item now.\n\n" + `{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"first"}}}`
-				if mode == "text-tool-after-prose" && strings.Contains(text, "put a tool call after plain text") {
+				if behavior == "text-tool-after-prose" && strings.Contains(text, "put a tool call after plain text") {
 					p.answer = fmt.Sprintf(`{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				}
 			case "system-prompt-append":
@@ -594,11 +705,11 @@ func runFakeACP(mode string) {
 			case "tool-malformed", "tool-malformed-once", "text-tool-malformed-once":
 				// A tool call with unescaped quotes; asked to write it again, the -once fakes answer with the session and its prompt count. The text- fake writes text before the call.
 				head := `{`
-				if mode == "text-tool-malformed-once" {
+				if behavior == "text-tool-malformed-once" {
 					head = `{"text":"Running it.",`
 				}
 				p.answer = head + `"tool_use":{"name":"Bash","input":{"command":"echo "hi""}}}`
-				if mode != "tool-malformed" && strings.Contains(text, "was not valid JSON") {
+				if behavior != "tool-malformed" && strings.Contains(text, "was not valid JSON") {
 					p.answer = head + fmt.Sprintf(`"tool_use":{"name":"Bash","input":{"command":"%s %d"}}}`, p.sid, sessionPrompts[p.sid])
 				}
 			case "tool-malformed-reuse":
@@ -649,7 +760,7 @@ func runFakeACP(mode string) {
 				// In tool-malformed-large-unfixable, disambiguation returns {"unfixable":true}.
 				switch {
 				case strings.Contains(text, "<malformed_json_excerpt>"):
-					if mode == "tool-malformed-large-unfixable" {
+					if behavior == "tool-malformed-large-unfixable" {
 						p.answer = `{"unfixable":true}`
 					} else if strings.Contains(text, "alpha") {
 						// Cluster 1: two unescaped quotes around "alpha" in the middle of the string.
@@ -668,7 +779,7 @@ func runFakeACP(mode string) {
 					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"rewritten.md","content":"full-rewrite"}}}`
 				case sessionPrompts[p.sid] == 1 || strings.Contains(text, "trigger-malformed"):
 					pad := strings.Repeat("x", 3000)
-					if mode == "tool-malformed-large-unfixable" {
+					if behavior == "tool-malformed-large-unfixable" {
 						pad = strings.Repeat("x", 20000)
 					}
 					// Include a raw newline before cluster 1, a /plan slash command inside cluster 1, and unescaped quotes around alpha and 中文.
@@ -685,7 +796,7 @@ func runFakeACP(mode string) {
 			case "tool-malformed-multitool-ok", "tool-malformed-multitool-reject":
 				switch {
 				case strings.Contains(text, "<boundary id="):
-					if mode == "tool-malformed-multitool-ok" {
+					if behavior == "tool-malformed-multitool-ok" {
 						p.answer = `{"valid_boundaries":[1]}`
 					} else {
 						p.answer = `{"valid_boundaries":[]}`
@@ -695,7 +806,7 @@ func runFakeACP(mode string) {
 				case strings.Contains(text, "was not valid JSON"):
 					p.answer = `{"tool_use":{"name":"Write","input":{"file_path":"safe.md","content":"single-write-rewritten"}}}`
 				case sessionPrompts[p.sid] == 1:
-					if mode == "tool-malformed-multitool-ok" {
+					if behavior == "tool-malformed-multitool-ok" {
 						seg := strings.Repeat("a", 1200) + ` "q" `
 						p.answer = `{"tool_uses":[{"name":"Read","input":{"file_path":"a.go"}},{"name":"Write","input":{"file_path":"big.md","content":"` + strings.Repeat(seg, 8) + `end"}}]}`
 					} else {
@@ -743,11 +854,52 @@ func runFakeACP(mode string) {
 				p.answer = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 36m46s.\n"
 			case "warning-text":
 				p.answer = "⚠ This answer ignored the envelope."
+			case "large":
+				p.answer = `{"text":"` + strings.Repeat("x", 300) + `"}`
+			case "segment-reject", "segment-truncated":
+				p.answer = fmt.Sprintf(`{"text":"%s %d %d"}`, p.sid, sessionPrompts[p.sid], len(text))
+				if strings.Contains(text, "Do not answer it yet") {
+					p.answer = `{"text":"ok"}`
+					if sessionPrompts[p.sid] == 1 {
+						if behavior == "segment-reject" {
+							p.stop = "refusal"
+						} else {
+							p.stop = "max_tokens"
+						}
+					}
+				}
+			case "segment-reject-second", "segment-truncated-second", "segment-missing-terminal-second":
+				if strings.Contains(text, "Do not answer it yet") && sessionPrompts[p.sid] == 2 {
+					switch behavior {
+					case "segment-reject-second":
+						p.stop = "refusal"
+					case "segment-truncated-second":
+						p.stop = "max_tokens"
+					default:
+						p.omitStop = true
+					}
+				}
+			case "no-terminal":
+				p.omitStop = true
+				p.answer = `{"text":"partial answer"}`
+			case "usage-repair":
+				switch {
+				case strings.Contains(text, "Do not answer it yet"):
+					p.answer = `{"text":"ok"}`
+				case strings.Contains(text, "put a tool call after plain text"):
+					p.answer = `{"text":"Updating.","tool_use":{"name":"fixture_update","input":{"value":"repaired"}}}`
+				default:
+					p.answer = `Updating the item now.{"text":"Updating the item now.","tool_use":{"name":"fixture_update","input":{"value":"first"}}}`
+				}
 			}
 			askPermission(p)
 		}
 	}
 }
+
+// fakePromptTimeline captures ordered image markers, tool call/result refs and
+// attachment omission notes from a prompt for acceptance assertions.
+var fakePromptTimeline = regexp.MustCompile(`\[image \d+ \(([^)]+)\) attached\]|\[tool (call|result) (C[0-9a-f]+)|\[[^\]]*attachment omitted: ([^\]]+)\]`)
 
 // fakeModels are the models the fake advertises in a new session's model option, in that order.
 var fakeModels = []string{"gemini-b-pro", DefaultModel, "gemini-a-flash"}

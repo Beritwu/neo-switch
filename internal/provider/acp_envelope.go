@@ -19,6 +19,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 	"google.golang.org/genai"
 
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -32,16 +33,31 @@ const acpPromptBudget = 150_000
 // They are the only text NeoSwitch puts in the session system prompt. Claude Code's own system instructions and tool definitions always travel in the prompt: Antigravity refuses any turn whose system prompt carries a line Claude Code identifies itself with (its billing header, "You are Claude Code, Anthropic's official CLI for Claude.", the Agent SDK identity line), answering a 429 "Resource has been exhausted (e.g. check quota)" however much quota is left, while the same text in the prompt passes (agy 1.5.18, 2026-11-27). NeoSwitch neither removes nor rewrites those lines.
 const acpAnswerInstructions = "Act as the language model for Claude Code. " + ModelIdentity + " Return exactly one JSON object and no markdown. For a normal answer use {\"text\":\"...\"}. To invoke one or more of the supplied Claude Code tools use {\"tool_uses\":[{\"name\":\"tool name\",\"input\":{...}},...]} (include multiple entries to run independent tools in parallel, optionally with \"text\"). Inside JSON strings, escape every double quote as \\\" and every literal backslash as \\\\. Do not use ACP tools, edit files, or run commands yourself.\n\n"
 
-// acpPiece is prompt text with the images that belong to it.
+// acpImageMarker ties an attached image payload to the byte range of the text
+// marker that says where it belongs. Splitting a long message uses this range
+// so each image travels with its own marker in its own fragment.
+type acpImageMarker struct {
+	start, end int
+	imageIndex int
+	attachRef  string
+}
+
+// acpPiece is prompt text with the images that belong to it and the stable
+// input/attachment/tool references it carries for trace mapping.
 type acpPiece struct {
-	text   string
-	images []acp.ContentBlock
+	text           string
+	images         []acp.ContentBlock
+	imageMarkers   []acpImageMarker
+	refs           []string
+	attachmentRefs []string
+	toolRefs       []string
 }
 
 // promptRenderer renders a request into prompt text. Images are numbered across the whole request.
 type promptRenderer struct {
 	acceptImages bool
 	images       int
+	plan         *acpInputPlan
 }
 
 // rawContext renders the un-neutralized system instructions and tool definitions, each "" when the request has none. Hashing the raw text keeps session change detection independent of agyCommands growing after session/new.
@@ -214,16 +230,29 @@ func contextPiecesForContinuation(system string, systemAppended bool, toolPieces
 
 // entry renders one message of the conversation.
 func (r *promptRenderer) entry(content *genai.Content) acpPiece {
+	return r.entryAt(-1, content)
+}
+
+// entryAt renders one message at its stable content index, attaching plan
+// metadata when a plan is present.
+func (r *promptRenderer) entryAt(contentIndex int, content *genai.Content) acpPiece {
 	p := r.builder()
+	p.contentIndex = contentIndex
 	p.out.WriteString(strings.ToUpper(string(content.Role)))
 	p.out.WriteString(":\n")
 	p.writeParts(content.Parts)
 	p.out.WriteString("\n\n")
-	return acpPiece{text: p.out.String(), images: p.images}
+	piece := acpPiece{text: p.out.String(), images: p.images, imageMarkers: p.imageMarkers, attachmentRefs: p.attachRefs, toolRefs: p.toolRefs}
+	if r.plan != nil {
+		if ref, ok := r.plan.msgRefs[contentIndex]; ok {
+			piece.refs = []string{ref}
+		}
+	}
+	return piece
 }
 
 func (r *promptRenderer) builder() *promptBuilder {
-	return &promptBuilder{renderer: r}
+	return &promptBuilder{renderer: r, plan: r.plan}
 }
 
 // acpPrompt renders the whole request as one prompt text, used by tests. Images become ACP image blocks sent after the text when the agent accepts them (acceptImages); the text marks where each one belongs. Attachments ACP cannot carry are marked as omitted so the model knows they existed.
@@ -242,8 +271,8 @@ const (
 	systemLabelRunes   = len("System instructions:\n")
 	toolsLabelRunes    = len("Claude Code tool definitions for context only:\n")
 	omittedAttachRunes = len("[ attachment omitted: the Antigravity ACP route cannot send it]\n")
-	toolCallHeadRunes  = len("[tool call ")
-	toolResHeadRunes   = len("[tool result ")
+	toolCallHeadRunes  = len("[tool call ") + shortToolRefRunes + 1
+	toolResHeadRunes   = len("[tool result ") + shortToolRefRunes + 1
 )
 
 // runeCountWriter counts UTF-8 runes written to it; used only with json.NewEncoder over req.Config.Tools, which writes complete valid UTF-8 in a single Write call.
@@ -426,17 +455,30 @@ func jsonFloatRunes(f float64) int {
 
 // conversationPieces renders the request for a session that holds nothing yet: system instructions, tool definitions, then every message. The tool definitions come before the messages so that the newest message ends the prompt.
 func conversationPieces(req translate.Request, acceptImages bool) []acpPiece {
-	r := &promptRenderer{acceptImages: acceptImages}
+	return conversationPiecesPlanned(req, acceptImages, nil)
+}
+
+func conversationPiecesPlanned(req translate.Request, acceptImages bool, plan *acpInputPlan) []acpPiece {
+	r := &promptRenderer{acceptImages: acceptImages, plan: plan}
 	system, tools := r.context(req)
 	pieces := contextPieces(system, tools, false)
-	for _, content := range req.Contents {
-		pieces = append(pieces, r.entry(content))
+	for i, content := range req.Contents {
+		if content == nil {
+			continue
+		}
+		pieces = append(pieces, r.entryAt(i, content))
 	}
 	return pieces
 }
 
 // acpPrompts packs pieces into the prompts that deliver them, none longer than acpPromptBudget. Each prompt but the last asks only for {"text":"ok"}; the last starts with instructions (empty when the session system prompt already holds them) and continued, which tells a session that already holds the conversation what the new text is. A piece too long for one prompt is split, at a line break where there is one.
 func acpPrompts(pieces []acpPiece, instructions, continued string) []acpPiece {
+	return acpPromptsPlanned(pieces, instructions, continued)
+}
+
+// acpPromptsPlanned packs pieces and preserves the segment metadata: which
+// stable input, attachment and tool references each prompt carries.
+func acpPromptsPlanned(pieces []acpPiece, instructions, continued string) []acpPiece {
 	const headroom = 1024
 	capacity := acpPromptBudget - len(instructions) - len(continued) - headroom
 	var bins []acpPiece
@@ -454,6 +496,15 @@ func acpPrompts(pieces []acpPiece, instructions, continued string) []acpPiece {
 			}
 			current.text += fragment.text
 			current.images = append(current.images, fragment.images...)
+			for _, ref := range fragment.refs {
+				current.refs = appendUniqueString(current.refs, ref)
+			}
+			for _, ref := range fragment.attachmentRefs {
+				current.attachmentRefs = appendUniqueString(current.attachmentRefs, ref)
+			}
+			for _, ref := range fragment.toolRefs {
+				current.toolRefs = appendUniqueString(current.toolRefs, ref)
+			}
 		}
 	}
 	flush()
@@ -469,18 +520,24 @@ func acpPrompts(pieces []acpPiece, instructions, continued string) []acpPiece {
 				head += fmt.Sprintf("This is the last part (%d of %d) of the conversation; the earlier parts are in the previous messages of this session.\n\n", len(bins), len(bins))
 			}
 		}
-		prompts[i] = acpPiece{text: head + bin.text, images: bin.images}
+		prompts[i] = acpPiece{
+			text: head + bin.text, images: bin.images,
+			refs: bin.refs, attachmentRefs: bin.attachmentRefs, toolRefs: bin.toolRefs,
+		}
 	}
 	return prompts
 }
 
-// splitPiece cuts a piece into fragments of at most capacity bytes, at the last line break of each fragment when it is in the fragment's second half, otherwise at a character boundary. Its images go with the last fragment.
+// splitPiece cuts a piece into fragments of at most capacity bytes, at the last line break of each fragment when it is in the fragment's second half, otherwise at a character boundary. Each attached image stays in the fragment that holds its marker (and never cuts through a marker); a piece without marker positions keeps its images with the last fragment. Stable input, attachment and tool references stay on every fragment so a message split across segments keeps the same reference.
 func splitPiece(piece acpPiece, capacity int) []acpPiece {
 	if len(piece.text) <= capacity {
 		return []acpPiece{piece}
 	}
-	var fragments []acpPiece
+	useMarkers := len(piece.imageMarkers) == len(piece.images) && len(piece.imageMarkers) > 0
 	text := piece.text
+	type span struct{ start, end int }
+	var spans []span
+	offset := 0
 	for len(text) > capacity {
 		cut := capacity
 		if newline := strings.LastIndexByte(text[:cut], '\n'); newline >= capacity/2 {
@@ -489,16 +546,79 @@ func splitPiece(piece acpPiece, capacity int) []acpPiece {
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
 			cut--
 		}
-		fragments = append(fragments, acpPiece{text: text[:cut]})
+		if useMarkers {
+			abs := offset + cut
+			for _, m := range piece.imageMarkers {
+				if abs > m.start && abs < m.end && m.start > offset {
+					abs = m.start
+				}
+			}
+			cut = abs - offset
+		}
+		spans = append(spans, span{offset, offset + cut})
+		offset += cut
 		text = text[cut:]
 	}
-	return append(fragments, acpPiece{text: text, images: piece.images})
+	spans = append(spans, span{offset, len(piece.text)})
+	fragments := make([]acpPiece, len(spans))
+	for i, sp := range spans {
+		fragments[i] = acpPiece{
+			text: piece.text[sp.start:sp.end],
+			refs: slices.Clone(piece.refs), toolRefs: slices.Clone(piece.toolRefs),
+		}
+	}
+	if !useMarkers {
+		last := len(fragments) - 1
+		fragments[last].images = piece.images
+		fragments[last].attachmentRefs = piece.attachmentRefs
+		return fragments
+	}
+	fragmentFor := func(pos int) int {
+		for i, sp := range spans {
+			if pos >= sp.start && pos < sp.end {
+				return i
+			}
+		}
+		return len(spans) - 1
+	}
+	placedImages := make([]bool, len(piece.images))
+	placedRefs := map[string]bool{}
+	for _, m := range piece.imageMarkers {
+		f := fragmentFor(m.start)
+		if m.imageIndex >= 0 && m.imageIndex < len(piece.images) && !placedImages[m.imageIndex] {
+			fragments[f].images = append(fragments[f].images, piece.images[m.imageIndex])
+			placedImages[m.imageIndex] = true
+		}
+		if m.attachRef != "" && !placedRefs[m.attachRef] {
+			fragments[f].attachmentRefs = append(fragments[f].attachmentRefs, m.attachRef)
+			placedRefs[m.attachRef] = true
+		}
+	}
+	last := len(fragments) - 1
+	for i, img := range piece.images {
+		if !placedImages[i] {
+			fragments[last].images = append(fragments[last].images, img)
+		}
+	}
+	for _, ref := range piece.attachmentRefs {
+		if !placedRefs[ref] {
+			fragments[last].attachmentRefs = append(fragments[last].attachmentRefs, ref)
+			placedRefs[ref] = true
+		}
+	}
+	return fragments
 }
 
 type promptBuilder struct {
-	out      strings.Builder
-	renderer *promptRenderer
-	images   []acp.ContentBlock
+	out          strings.Builder
+	renderer     *promptRenderer
+	plan         *acpInputPlan
+	contentIndex int
+	attCursor    int
+	images       []acp.ContentBlock
+	imageMarkers []acpImageMarker
+	attachRefs   []string
+	toolRefs     []string
 }
 
 func (p *promptBuilder) writeParts(parts []*genai.Part) {
@@ -515,11 +635,15 @@ func (p *promptBuilder) writeParts(parts []*genai.Part) {
 		}
 		if part.FunctionCall != nil {
 			args, _ := json.Marshal(part.FunctionCall.Args)
-			fmt.Fprintf(&p.out, "[tool call %s %s]\n", part.FunctionCall.Name, agyCommands.json(string(args)))
+			ref := shortToolRef(part.FunctionCall.ID, part.FunctionCall.Name)
+			p.toolRefs = appendUniqueString(p.toolRefs, ref)
+			fmt.Fprintf(&p.out, "[tool call %s %s %s]\n", ref, part.FunctionCall.Name, agyCommands.json(string(args)))
 		}
 		if part.FunctionResponse != nil {
 			response, _ := json.Marshal(part.FunctionResponse.Response)
-			fmt.Fprintf(&p.out, "[tool result %s %s]\n", part.FunctionResponse.Name, agyCommands.json(string(response)))
+			ref := shortToolRef(part.FunctionResponse.ID, part.FunctionResponse.Name)
+			p.toolRefs = appendUniqueString(p.toolRefs, ref)
+			fmt.Fprintf(&p.out, "[tool result %s %s %s]\n", ref, part.FunctionResponse.Name, agyCommands.json(string(response)))
 			for _, media := range part.FunctionResponse.Parts {
 				if media != nil && media.InlineData != nil {
 					p.attach(media.InlineData.MIMEType, media.InlineData.Data)
@@ -530,13 +654,34 @@ func (p *promptBuilder) writeParts(parts []*genai.Part) {
 }
 
 func (p *promptBuilder) attach(mimeType string, data []byte) {
+	attachRef := ""
+	if p.plan != nil {
+		var rec *protocol.AttachmentRecord
+		if indices := p.plan.attByContent[p.contentIndex]; p.attCursor < len(indices) {
+			rec = &p.plan.attachments[indices[p.attCursor]]
+		}
+		p.attCursor++
+		if rec != nil {
+			if rec.Disposition == "omitted" {
+				fmt.Fprintf(&p.out, "[%s attachment omitted: %s]\n", mimeType, rec.Reason)
+				return
+			}
+			p.attachRefs = appendUniqueString(p.attachRefs, rec.Ref)
+			attachRef = rec.Ref
+		}
+	}
 	if !p.renderer.acceptImages || !strings.HasPrefix(mimeType, "image/") {
 		fmt.Fprintf(&p.out, "[%s attachment omitted: the Antigravity ACP route cannot send it]\n", mimeType)
 		return
 	}
 	p.renderer.images++
+	imageIndex := len(p.images)
 	p.images = append(p.images, acp.ImageBlock(base64.StdEncoding.EncodeToString(data), mimeType))
+	start := p.out.Len()
 	fmt.Fprintf(&p.out, "[image %d (%s) attached]\n", p.renderer.images, mimeType)
+	p.imageMarkers = append(p.imageMarkers, acpImageMarker{
+		start: start, end: p.out.Len(), imageIndex: imageIndex, attachRef: attachRef,
+	})
 }
 
 // ---- answer ----
@@ -560,8 +705,58 @@ var toolUseStart = regexp.MustCompile(`^\s*\{\s*(?:"text"\s*:\s*"(?:[^"\\]|\\.)*
 
 // acpToolCall is one tool invocation inside an envelope.
 type acpToolCall struct {
+	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name"`
 	Input json.RawMessage `json:"input"`
+}
+
+// answerParseOptions narrows how a finished answer is interpreted. The zero
+// value keeps the historical compatibility behavior; strict enables whole-batch
+// validation, tool choice/declaration checks and precision-preserving input.
+type answerParseOptions struct {
+	strict           bool
+	names            map[string]struct{}
+	schemas          map[string]any
+	hasTools         bool
+	toolChoiceMode   string // auto | any | none | tool | validated | ""
+	toolChoiceTarget string
+}
+
+func answerParseOptionsFor(req translate.Request, names map[string]struct{}) answerParseOptions {
+	opts := answerParseOptions{names: names}
+	if req.Config != nil && len(req.Config.Tools) > 0 {
+		opts.hasTools = true
+	}
+	opts.toolChoiceMode = "auto"
+	if req.Config != nil && req.Config.ToolConfig != nil && req.Config.ToolConfig.FunctionCallingConfig != nil {
+		fc := req.Config.ToolConfig.FunctionCallingConfig
+		switch fc.Mode {
+		case genai.FunctionCallingConfigModeNone:
+			opts.toolChoiceMode = "none"
+		case genai.FunctionCallingConfigModeAny:
+			if len(fc.AllowedFunctionNames) > 0 {
+				opts.toolChoiceMode = "tool"
+				opts.toolChoiceTarget = fc.AllowedFunctionNames[0]
+			} else {
+				opts.toolChoiceMode = "any"
+			}
+		case genai.FunctionCallingConfigModeAuto:
+			opts.toolChoiceMode = "auto"
+		case "":
+			opts.toolChoiceMode = "auto"
+		default:
+			opts.toolChoiceMode = strings.ToLower(string(fc.Mode))
+		}
+	}
+	opts.strict = acpStrict(req)
+	if opts.strict {
+		opts.schemas = translate.ToolInputSchemas(req.Config)
+	}
+	return opts
+}
+
+func strictToolError(code, stage, message string) error {
+	return protocol.Errorf(code, stage, false, 502, "api_error", message)
 }
 
 // acpEnvelope is the JSON object the prompt asks for.
@@ -629,9 +824,17 @@ type answerParseDetail struct {
 	extraBraces    int
 	extraClosing   string
 	repairedTail   string
+	tailBefore     string
+	tailAfter      string
+	jsonBefore     string
+	jsonAfter      string
 	trailingBytes  int
 	trailingKind   string
 	envelopeKind   string
+	inputCalls     int
+	keptCalls      int
+	droppedCalls   int
+	mergedObjects  int
 }
 
 // classifyNoEnvelope reports whether raw is genuine plain-prose text without a JSON envelope and returns a static, content-free classification explaining why it was accepted or rejected, excluding fenced blocks, multi-backtick/unclosed/JSON-like backticks, bare JSON objects/arrays/strings, or any embedded {"tool_use": / {"tool_uses": / {"text": fragment. Plain prose opening with a closed single-backtick inline code span (such as “ `acp_session.go` was updated. “) is accepted.
@@ -776,6 +979,25 @@ func strictToolCallsEnvelope(raw string) bool {
 	return errors.Is(err, io.EOF)
 }
 
+// validateStrictEnvelopeShapes rejects answer objects with unknown or duplicate
+// keys in strict mode, so a reply cannot hide extra actions or fields that the
+// historical decoder would silently ignore or overwrite.
+func validateStrictEnvelopeShapes(raw string) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	for {
+		var msg json.RawMessage
+		err := dec.Decode(&msg)
+		if err != nil {
+			// Invalid trailing content is classified separately by the parser.
+			return nil
+		}
+		if !strictToolCallsEnvelope(strings.TrimSpace(string(msg))) {
+			return strictToolError(protocol.ReasonToolBatchRejected, protocol.StageTool,
+				"strict mode rejected the tool batch: an answer object had unknown or duplicate fields; zero tool calls were delivered")
+		}
+	}
+}
+
 func strictRawToolCalls(raw json.RawMessage) bool {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -836,6 +1058,11 @@ func strictToolCallObject(raw string) bool {
 			if err := dec.Decode(&name); err != nil || strings.TrimSpace(name) == "" {
 				return false
 			}
+		case "id":
+			var id string
+			if err := dec.Decode(&id); err != nil {
+				return false
+			}
 		case "input":
 			var rawInput json.RawMessage
 			if err := dec.Decode(&rawInput); err != nil {
@@ -843,8 +1070,7 @@ func strictToolCallObject(raw string) bool {
 			}
 			trimmed := strings.TrimSpace(string(rawInput))
 			if trimmed != "" && trimmed != "null" {
-				var input map[string]any
-				if json.Unmarshal([]byte(trimmed), &input) != nil {
+				if _, err := decodeJSONMapUseNumber([]byte(trimmed)); err != nil {
 					return false
 				}
 			}
@@ -912,17 +1138,35 @@ func parseAnswerDetail(raw string) ([]*genai.Part, answerParseDetail, error) {
 }
 
 func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.Part, answerParseDetail, error) {
+	return parseAnswerDetailWithOptions(raw, stopReason, answerParseOptions{})
+}
+
+func strictToolChoiceEmptyError(opts answerParseOptions) error {
+	if opts.strict && (opts.toolChoiceMode == "any" || opts.toolChoiceMode == "tool") {
+		return strictToolError(protocol.ReasonToolChoiceViolation, protocol.StageTool,
+			fmt.Sprintf("strict mode requires at least one tool call because tool_choice is %q, but the answer contained none", opts.toolChoiceMode))
+	}
+	return nil
+}
+
+func parseAnswerDetailWithOptions(raw string, stopReason acp.StopReason, opts answerParseOptions) ([]*genai.Part, answerParseDetail, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, answerParseDetail{}, errEmptyACPAnswer
 	}
 	clean := stripCodeFence(raw)
 	envelopes, complete, trailing, _ := decodeEnvelopes(clean)
+	parsedSource := clean
 	repairedTail := ""
+	jsonRepairBefore, jsonRepairAfter := "", ""
 	if len(envelopes) == 0 {
 		// Models write literal newlines or tabs inside JSON strings, and backslashes that are no JSON escape (a regular expression's \. or \|, a Windows path); accept those before giving up on the envelope.
 		repaired := repairJSONStrings(clean)
 		var err error
 		envelopes, complete, trailing, err = decodeEnvelopes(repaired)
+		if len(envelopes) > 0 && repaired != clean {
+			jsonRepairBefore, jsonRepairAfter = clean, repaired
+			parsedSource = repaired
+		}
 		if len(envelopes) == 0 {
 			var candidates []tailRepairCandidate
 			if !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -936,6 +1180,8 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 				if fixedEnvelopes, fixedComplete, fixedTrailing, fixedErr := decodeEnvelopes(cand.fixed); fixedErr == nil && fixedComplete && len(fixedEnvelopes) == 1 && validToolCallsEnvelope(fixedEnvelopes[0]) && strictToolCallsEnvelope(cand.fixed) {
 					envelopes, complete, trailing, err = fixedEnvelopes, true, fixedTrailing, nil
 					repairedTail = cand.kind
+					jsonRepairBefore, jsonRepairAfter = repaired, cand.fixed
+					parsedSource = cand.fixed
 					break
 				}
 			}
@@ -951,12 +1197,27 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 		}
 		if text, ok := textWithStrayQuotes(clean); ok {
 			acpLogger.Warn("Antigravity left quotes unescaped in its text; reading them as part of the text")
+			if err := strictToolChoiceEmptyError(opts); err != nil {
+				return nil, answerParseDetail{}, err
+			}
 			return []*genai.Part{{Text: text}}, answerParseDetail{exact: true}, nil
 		}
 	}
 	if len(envelopes) == 0 {
 		plainProse, noEnvelopeKind := classifyNoEnvelope(raw)
+		if err := strictToolChoiceEmptyError(opts); err != nil {
+			return nil, answerParseDetail{}, err
+		}
 		return []*genai.Part{{Text: raw}}, answerParseDetail{inexactReason: "no_envelope", plainProse: plainProse, noEnvelopeKind: noEnvelopeKind}, nil
+	}
+	if opts.strict && len(envelopes) > 1 {
+		return nil, answerParseDetail{}, strictToolError(protocol.ReasonMultipleEnvelopes, protocol.StageTool,
+			fmt.Sprintf("strict mode rejected the tool batch: the answer had %d separate top-level JSON objects; zero tool calls were delivered", len(envelopes)))
+	}
+	if opts.strict {
+		if err := validateStrictEnvelopeShapes(parsedSource); err != nil {
+			return nil, answerParseDetail{}, err
+		}
 	}
 	if len(envelopes) == 1 && !complete && len(envelopes[0].ToolUse) == 0 && len(envelopes[0].ToolUses) == 0 && textEnvelopePrefix.MatchString(clean) {
 		if toolKeyAfterText.MatchString(clean) || toolUseStart.MatchString(trailing) {
@@ -966,14 +1227,36 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 		if textEnvelopeEnd.MatchString(trailing) && !hasEmbeddedToolUse(trailing) && hasUnmatchedFinalBrace(trailing) && !endsWithValidJSONObject(trailing) {
 			if text, ok := textWithStrayQuotes(clean); ok {
 				acpLogger.Warn("Antigravity left quotes unescaped in its text; reading them as part of the text")
+				if err := strictToolChoiceEmptyError(opts); err != nil {
+					return nil, answerParseDetail{}, err
+				}
 				return []*genai.Part{{Text: text}}, answerParseDetail{exact: true, envelopeKind: "text"}, nil
 			}
 		}
 	}
 	detail := answerParseDetail{exact: complete && len(envelopes) == 1, repairedTail: repairedTail}
+	if repairedTail != "" {
+		detail.tailBefore, detail.tailAfter = jsonRepairBefore, jsonRepairAfter
+		// The tail repair already accounts for the pre-repair text; do not
+		// report the JSON string normalization separately as a second repair.
+		jsonRepairBefore, jsonRepairAfter = "", ""
+	}
+	if jsonRepairBefore != "" && jsonRepairAfter != "" && jsonRepairBefore != jsonRepairAfter {
+		detail.jsonBefore, detail.jsonAfter = jsonRepairBefore, jsonRepairAfter
+	}
 	if len(envelopes) > 1 {
 		detail.inexactReason = "multiple_envelopes"
+		detail.mergedObjects = len(envelopes) - 1
 	} else if !complete {
+		if opts.strict {
+			trimmedTrailing := strings.TrimSpace(trailing)
+			if trimmedTrailing != "" {
+				return nil, answerParseDetail{}, strictToolError(protocol.ReasonTrailingContent, protocol.StageTool,
+					fmt.Sprintf("strict mode rejected the tool batch: %d bytes of unexplained trailing content followed the answer object (kind %s); zero tool calls were delivered", len(trimmedTrailing), classifyTrailing(trimmedTrailing)))
+			}
+			return nil, answerParseDetail{}, strictToolError(protocol.ReasonTrailingContent, protocol.StageTool,
+				"strict mode rejected the tool batch: the answer object was followed by incomplete trailing content")
+		}
 		if trailing == "}" || trailing == "}}" {
 			// 1-2 stray closing braces after one complete envelope drop no text or tool call; keep the session reusable.
 			detail.exact = true
@@ -990,6 +1273,8 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 	}
 	var texts []string
 	var calls []*genai.Part
+	explicitIDs := map[string]bool{}
+	keyIDs := map[string][]string{}
 	for _, envelope := range envelopes {
 		if envelope.Text != "" && !slices.Contains(texts, envelope.Text) {
 			texts = append(texts, envelope.Text)
@@ -1001,43 +1286,109 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 		if len(rawCalls) == 0 {
 			continue
 		}
+		detail.inputCalls += len(rawCalls)
 		if len(calls) > 0 {
 			for _, dropped := range rawCalls {
 				var input map[string]any
 				if len(dropped.Input) > 0 && string(dropped.Input) != "null" {
-					_ = json.Unmarshal(dropped.Input, &input)
+					input, _ = decodeJSONMapUseNumber(dropped.Input)
 					restoreBackslashLetters(input)
 				}
 				if !hasMatchingCall(calls, dropped.Name, input) {
 					acpLogger.Warn("Antigravity answered with tool calls in more than one JSON object; only the first object's calls are run", "first", calls[0].FunctionCall.Name, "dropped", dropped.Name)
 				}
+				detail.droppedCalls++
 			}
 			continue
 		}
 		for _, tc := range rawCalls {
 			if strings.TrimSpace(tc.Name) == "" {
+				if opts.strict {
+					return nil, answerParseDetail{}, strictToolError(protocol.ReasonToolBatchRejected, protocol.StageTool, "strict mode rejected the tool batch: a tool call had no name; zero tool calls were delivered")
+				}
 				return nil, answerParseDetail{}, errors.New("Antigravity ACP returned a tool call without a name")
 			}
 			var input map[string]any
-			if len(tc.Input) > 0 && string(tc.Input) != "null" {
-				if err := json.Unmarshal(tc.Input, &input); err != nil {
+			if trimmed := strings.TrimSpace(string(tc.Input)); trimmed != "" && trimmed != "null" {
+				decoded, err := decodeJSONMapUseNumber([]byte(trimmed))
+				if err != nil {
+					if opts.strict {
+						return nil, answerParseDetail{}, strictToolError(protocol.ReasonToolBatchRejected, protocol.StageTool, "strict mode rejected the tool batch: a tool input was not a JSON object")
+					}
 					return nil, answerParseDetail{}, fmt.Errorf("decode Antigravity ACP tool call: %w", err)
 				}
-				restoreBackslashLetters(input)
+				input = decoded
+				if !opts.strict {
+					// Compatibility keeps the historical heuristic for
+					// under-escaped \b/\f; strict preserves decoded string content.
+					restoreBackslashLetters(input)
+				}
+			}
+			if opts.strict {
+				if tc.ID != "" {
+					if explicitIDs[tc.ID] {
+						return nil, answerParseDetail{}, strictToolError(protocol.ReasonDuplicateToolCall, protocol.StageTool,
+							"strict mode rejected the tool batch: two tool calls used the same explicit call ID; zero tool calls were delivered")
+					}
+					explicitIDs[tc.ID] = true
+				}
+				argsKey := tc.Name + "\x00" + canonicalJSON(input)
+				duplicate := false
+				if prior := keyIDs[argsKey]; len(prior) > 0 {
+					duplicate = true
+					if tc.ID != "" {
+						distinct := true
+						for _, pid := range prior {
+							if pid == "" || pid == tc.ID {
+								distinct = false
+								break
+							}
+						}
+						if distinct {
+							duplicate = false
+						}
+					}
+				}
+				if duplicate {
+					return nil, answerParseDetail{}, strictToolError(protocol.ReasonDuplicateToolCall, protocol.StageTool,
+						"strict mode rejected the tool batch: the answer repeated an identical tool call without distinct explicit call IDs; zero tool calls were delivered")
+				}
+				keyIDs[argsKey] = append(keyIDs[argsKey], tc.ID)
+				callID := tc.ID
+				if callID == "" {
+					// Deterministic local ID: retries, non-stream and stream
+					// deliveries of the same logical call derive the same
+					// external tool ID.
+					callID = fmt.Sprintf("acp_tool_%d_%s", len(calls), protocol.Digest(tc.Name + "\x00" + canonicalJSON(input))[:16])
+				}
+				calls = append(calls, &genai.Part{FunctionCall: &genai.FunctionCall{ID: callID, Name: tc.Name, Args: input}})
+				continue
 			}
 			if hasMatchingCall(calls, tc.Name, input) {
 				detail.exact = false
 				if detail.inexactReason == "" {
 					detail.inexactReason = "duplicate_tool_call"
 				}
+				detail.droppedCalls++
 				acpLogger.Warn("Antigravity repeated an identical tool call in tool_uses; duplicate dropped", "tool", tc.Name)
 				continue
 			}
 			calls = append(calls, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "acp_tool_" + rand.Text(), Name: tc.Name, Args: input}})
 		}
 	}
+	detail.keptCalls = len(calls)
 	if len(envelopes) > 1 {
 		acpLogger.Warn("Antigravity answered with more than one JSON object; they were merged", "objects", len(envelopes))
+	}
+	if opts.strict {
+		if err := validateStrictParsedCalls(calls, opts); err != nil {
+			return nil, answerParseDetail{}, err
+		}
+		if len(calls) == 0 {
+			if err := strictToolChoiceEmptyError(opts); err != nil {
+				return nil, answerParseDetail{}, err
+			}
+		}
 	}
 	var parts []*genai.Part
 	if len(texts) > 0 {
@@ -1045,6 +1396,10 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 	}
 	parts = append(parts, calls...)
 	if len(parts) == 0 {
+		if opts.strict {
+			return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonEmptyAnswer, protocol.StageTermination, false, 502, "api_error",
+				"strict mode did not report normal completion for an answer with neither text nor a tool call")
+		}
 		return nil, answerParseDetail{}, errors.New("Antigravity ACP returned neither text nor a tool call")
 	}
 	if len(calls) > 0 {
@@ -1053,6 +1408,52 @@ func parseAnswerDetailWithStop(raw string, stopReason acp.StopReason) ([]*genai.
 		detail.envelopeKind = "text"
 	}
 	return parts, detail, nil
+}
+
+// validateStrictParsedCalls enforces tool_choice and final tool declarations on
+// the whole parsed batch before any tool block is returned.
+func validateStrictParsedCalls(calls []*genai.Part, opts answerParseOptions) error {
+	switch opts.toolChoiceMode {
+	case "none":
+		if len(calls) > 0 {
+			return strictToolError(protocol.ReasonToolChoiceViolation, protocol.StageTool,
+				fmt.Sprintf("strict mode rejected %d tool call(s): tool_choice is none, so no tool may be called", len(calls)))
+		}
+		return nil
+	case "any", "tool":
+		if len(calls) == 0 {
+			return strictToolChoiceEmptyError(opts)
+		}
+	}
+	for _, part := range calls {
+		if part == nil || part.FunctionCall == nil {
+			continue
+		}
+		name := part.FunctionCall.Name
+		if !opts.hasTools {
+			return strictToolError(protocol.ReasonToolNotOffered, protocol.StageTool,
+				fmt.Sprintf("strict mode rejected tool call %q: no tools were declared for this request", name))
+		}
+		if opts.toolChoiceMode == "tool" && name != opts.toolChoiceTarget {
+			return strictToolError(protocol.ReasonToolChoiceViolation, protocol.StageTool,
+				fmt.Sprintf("strict mode rejected tool call %q: tool_choice requires only %q", name, opts.toolChoiceTarget))
+		}
+		if _, ok := opts.names[name]; !ok {
+			return strictToolError(protocol.ReasonToolNotOffered, protocol.StageTool,
+				fmt.Sprintf("strict mode rejected tool call %q: it is not among the final tool declarations for this request", name))
+		}
+		if schema, ok := opts.schemas[name]; ok && schema != nil {
+			args := part.FunctionCall.Args
+			if args == nil {
+				args = map[string]any{}
+			}
+			if err := translate.ValidateToolArgsSchema(name, args, schema); err != nil {
+				return strictToolError(protocol.ReasonToolBatchRejected, protocol.StageTool,
+					fmt.Sprintf("strict mode rejected the tool batch: %v; zero tool calls were delivered", err))
+			}
+		}
+	}
+	return nil
 }
 
 func hasMatchingCall(calls []*genai.Part, name string, input map[string]any) bool {
@@ -1363,12 +1764,53 @@ func acpAnswerParts(raw string, result acp.PromptResponse, names map[string]stru
 }
 
 func acpAnswerPartsDetail(raw string, result acp.PromptResponse, names map[string]struct{}) ([]*genai.Part, answerParseDetail, error) {
+	return acpAnswerPartsDetailWithOptions(raw, result, names, answerParseOptions{names: names})
+}
+
+func acpAnswerPartsDetailWithOptions(raw string, result acp.PromptResponse, names map[string]struct{}, opts answerParseOptions) ([]*genai.Part, answerParseDetail, error) {
+	if opts.names == nil {
+		opts.names = names
+	}
+	switch result.StopReason {
+	case "":
+		return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, 502, "api_error",
+			"upstream gave no terminal stop reason; the answer is not reported as normally completed")
+	case acp.StopReasonCancelled:
+		return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonUpstreamCancelled, protocol.StageTermination, false, 502, "api_error",
+			"upstream cancelled the prompt; the answer is not reported as normally completed")
+	case acp.StopReasonEndTurn:
+	case acp.StopReasonMaxTokens:
+		if opts.strict {
+			return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonUpstreamTruncated, protocol.StageTermination, false, 502, "api_error",
+				"strict mode rejected a truncated upstream answer (stop reason max_tokens); no tool batch was delivered and the answer is not complete")
+		}
+	case acp.StopReasonRefusal:
+		if opts.strict {
+			return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonUpstreamRefused, protocol.StageTermination, false, 502, "api_error",
+				"strict mode reports an upstream refusal as a failure distinct from normal completion")
+		}
+	default:
+		return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, 502, "api_error",
+			fmt.Sprintf("upstream gave unrecognized terminal stop reason %q; the answer is not reported as normally completed", result.StopReason))
+	}
 	if result.StopReason == acp.StopReasonEndTurn && toolUseAfterProse(raw, names) {
+		if opts.strict {
+			return nil, answerParseDetail{}, strictToolError(protocol.ReasonToolBatchRejected, protocol.StageTool,
+				"strict mode rejected the tool batch: a tool call was written after plain text instead of inside the envelope; zero tool calls were delivered")
+		}
 		return nil, answerParseDetail{}, &malformedToolUseError{cause: errors.New("tool call written after plain text"), afterProse: true}
 	}
-	parts, detail, err := parseAnswerDetailWithStop(raw, result.StopReason)
+	parts, detail, err := parseAnswerDetailWithOptions(raw, result.StopReason, opts)
 	if errors.Is(err, errEmptyACPAnswer) && result.StopReason == acp.StopReasonRefusal {
+		if opts.strict {
+			return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonUpstreamRefused, protocol.StageTermination, false, 502, "api_error",
+				"strict mode reports an upstream refusal as a failure distinct from normal completion")
+		}
 		return nil, answerParseDetail{}, nil
+	}
+	if errors.Is(err, errEmptyACPAnswer) && opts.strict {
+		return nil, answerParseDetail{}, protocol.Errorf(protocol.ReasonEmptyAnswer, protocol.StageTermination, false, 502, "api_error",
+			"strict mode rejected an empty upstream answer; it is not reported as a normal completion")
 	}
 	if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && result.StopReason == acp.StopReasonMaxTokens {
 		acpLogger.Warn("Antigravity reached its output limit inside a tool call; passing it on as text")
@@ -1540,10 +1982,20 @@ type envelopeDecoder struct {
 	extraBraces      int
 	extraClosing     string
 	repairedTail     string
+	tailBefore       string
+	tailAfter        string
+	jsonBefore       string
+	jsonAfter        string
 	trailingBytes    int
 	trailingKind     string
 	envelopeKind     string
+	inputCalls       int
+	keptCalls        int
+	droppedCalls     int
+	mergedObjects    int
+	parseOpts        answerParseOptions
 	toolNames        map[string]struct{}
+	strict           bool
 }
 
 // feed adds a chunk and returns the text that can be shown now.
@@ -1683,10 +2135,16 @@ func decodeJSONStringBody(body string) (string, error) {
 
 // finish parses the complete answer and returns the parts not streamed yet: the rest of the text, if any, and any tool calls. The whole answer is kept in answer, and exact reports whether it was one clean envelope matching any text already streamed to Claude Code.
 func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, error) {
-	parts, detail, err := acpAnswerPartsDetail(d.raw.String(), result, d.toolNames)
+	opts := d.parseOpts
+	if opts.names == nil {
+		opts.names = d.toolNames
+	}
+	parts, detail, err := acpAnswerPartsDetailWithOptions(d.raw.String(), result, d.toolNames, opts)
 	d.answer, d.exact, d.inexactReason, d.plainProse, d.noEnvelopeKind = parts, detail.exact, detail.inexactReason, detail.plainProse, detail.noEnvelopeKind
 	d.streamedMismatch = false
 	d.extraBraces, d.extraClosing, d.repairedTail, d.trailingBytes, d.trailingKind, d.envelopeKind = detail.extraBraces, detail.extraClosing, detail.repairedTail, detail.trailingBytes, detail.trailingKind, detail.envelopeKind
+	d.tailBefore, d.tailAfter, d.jsonBefore, d.jsonAfter = detail.tailBefore, detail.tailAfter, detail.jsonBefore, detail.jsonAfter
+	d.inputCalls, d.keptCalls, d.droppedCalls, d.mergedObjects = detail.inputCalls, detail.keptCalls, detail.droppedCalls, detail.mergedObjects
 	if err != nil || d.emitted.Len() == 0 {
 		return parts, err
 	}
@@ -1710,6 +2168,10 @@ func (d *envelopeDecoder) finish(result acp.PromptResponse) ([]*genai.Part, erro
 		d.streamedMismatch = true
 		if d.inexactReason == "" {
 			d.inexactReason = "streamed_text_mismatch"
+		}
+		if opts.strict {
+			return nil, protocol.Errorf(protocol.ReasonStreamedTextConflict, protocol.StageStream, false, 502, "api_error",
+				"strict mode detected a conflict between already-streamed text and the final answer; no tool batch was delivered")
 		}
 	}
 	return rest, nil

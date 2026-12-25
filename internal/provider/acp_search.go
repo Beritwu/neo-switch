@@ -13,6 +13,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -81,8 +82,35 @@ func (a *AntigravityACP) SearchWeb(ctx context.Context, req translate.Request, o
 			c.release()
 		}
 	}()
-	// The search answers the main thread's WebSearch tool, so the main model runs it.
-	s, err := a.newSession(ctx, c, a.model, "", sessionModelMain)
+	searchModel := a.model
+	cfg := acpAuxiliaryConfig()
+	if !cfg.AllowsPurpose("search") || !cfg.AllowsModel(searchModel) {
+		fallback, hasFallback := acpAuxiliaryFallbackModel(cfg, a.model)
+		if !hasFallback || !cfg.AllowsPurpose("search") {
+			if acpStrict(req) {
+				return translate.SearchResult{}, protocol.Errorf(protocol.ReasonAuxiliaryPolicyDenied, protocol.StageAuxiliary, false, 400, "invalid_request_error",
+					fmt.Sprintf("strict mode auxiliary policy denies search on model %q; no search was started", searchModel))
+			}
+			fallback = a.model
+		}
+		if acpStrict(req) {
+			if req.Trace != nil {
+				req.Trace.AddDiagnostic(protocol.Diagnostic{
+					Code: "auxiliary_fallback", Stage: protocol.StageAuxiliary,
+					Message:  fmt.Sprintf("search uses configured allowed fallback model %q", fallback),
+					Severity: "info",
+				})
+			}
+		} else if req.Trace != nil {
+			req.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code: "auxiliary_degraded", Stage: protocol.StageAuxiliary,
+				Message:  fmt.Sprintf("auxiliary request (search) is restricted by configuration; using model %q", fallback),
+				Severity: "warning",
+			})
+		}
+		searchModel = fallback
+	}
+	s, err := a.newSession(ctx, c, searchModel, "", sessionModelMain)
 	if err != nil {
 		return translate.SearchResult{}, err
 	}
@@ -136,7 +164,13 @@ func (a *AntigravityACP) SearchWeb(ctx context.Context, req translate.Request, o
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		result, err := a.prompt(ctx, c, s, acpPiece{text: searchPrompt(req, c.imagePrompts)}, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), onUpdate)
+		searchReq := req
+		searchReq.Purpose = "search"
+		if searchReq.Mode == "" && req.Trace != nil {
+			searchReq.Mode = req.Trace.Mode()
+		}
+		opt := promptTraceOptions{req: searchReq, purpose: "search", trigger: "web_search", parentAttemptID: acpLastAttemptID(req.Trace, "main", "replay"), segment: 1, segments: 1, generation: 1}
+		result, _, err := a.promptTraced(ctx, c, s, acpPiece{text: searchPrompt(req, c.imagePrompts)}, acp.SessionConfigValueId(strings.ToLower(string(req.ThinkingLevel))), onUpdate, opt)
 		done <- outcome{result, err}
 	}()
 	var out outcome

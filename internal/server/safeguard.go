@@ -15,6 +15,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/yldm-ai/neo-switch/internal/anthropic"
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -55,6 +56,13 @@ var (
 // judge model when the backend has one.
 type SafeguardJudge interface {
 	JudgeSafeguard(ctx context.Context, system, prompt string) (string, error)
+}
+
+// TracedSafeguardJudge is the optional traced form of SafeguardJudge. It
+// records the auxiliary safety call under the current turn while preserving
+// fail-closed behaviour.
+type TracedSafeguardJudge interface {
+	JudgeSafeguardTraced(ctx context.Context, system, prompt string, turn *protocol.Turn) (string, error)
 }
 
 type safeguardTool struct {
@@ -121,6 +129,10 @@ func emptySafeguardResults(req anthropic.MessagesRequest) []anthropic.SafeguardR
 // is non-nil it is called periodically on the caller's goroutine while waiting (for SSE ping).
 // It never fails the main turn: any error or timeout produces fail-closed "unavailable" verdicts.
 func evaluateSafeguards(parentCtx context.Context, backend Backend, req anthropic.MessagesRequest, tools []safeguardTool, onTick func()) []anthropic.SafeguardResult {
+	return evaluateSafeguardsWithTurn(parentCtx, backend, req, tools, onTick, nil)
+}
+
+func evaluateSafeguardsWithTurn(parentCtx context.Context, backend Backend, req anthropic.MessagesRequest, tools []safeguardTool, onTick func(), turn *protocol.Turn) []anthropic.SafeguardResult {
 	if len(req.Safeguards) == 0 {
 		return nil
 	}
@@ -140,8 +152,11 @@ func evaluateSafeguards(parentCtx context.Context, backend Backend, req anthropi
 			results = append(results, unavailableResult(tools, "error"))
 			continue
 		}
-		verdicts, reason := runSafeguardJudge(parentCtx, backend, req, sg, tools, onTick)
+		verdicts, reason := runSafeguardJudgeWithTurn(parentCtx, backend, req, sg, tools, onTick, turn)
 		if reason != "" {
+			if turn != nil {
+				turn.AddDiagnostic(protocol.Diagnostic{Code: protocol.ReasonSafeguardUnavailable, Stage: protocol.StageAuxiliary, Message: fmt.Sprintf("safety judgment unavailable (fail-closed): %s", reason), Severity: "error", ReasonCode: protocol.ReasonSafeguardUnavailable})
+			}
 			results = append(results, unavailableResult(tools, reason))
 			continue
 		}
@@ -171,6 +186,10 @@ func unavailableResult(tools []safeguardTool, reason string) anthropic.Safeguard
 }
 
 func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic.MessagesRequest, sg anthropic.SafeguardRequest, tools []safeguardTool, onTick func()) (map[string]anthropic.SafeguardVerdict, string) {
+	return runSafeguardJudgeWithTurn(parentCtx, backend, req, sg, tools, onTick, nil)
+}
+
+func runSafeguardJudgeWithTurn(parentCtx context.Context, backend Backend, req anthropic.MessagesRequest, sg anthropic.SafeguardRequest, tools []safeguardTool, onTick func(), turn *protocol.Turn) (map[string]anthropic.SafeguardVerdict, string) {
 	if backend == nil {
 		return nil, "error"
 	}
@@ -198,10 +217,12 @@ func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic
 	go func() {
 		var raw string
 		var err error
-		if judge, ok := backend.(SafeguardJudge); ok {
+		if judge, ok := backend.(TracedSafeguardJudge); ok && turn != nil {
+			raw, err = judge.JudgeSafeguardTraced(judgeCtx, system, prompt, turn)
+		} else if judge, ok := backend.(SafeguardJudge); ok {
 			raw, err = judge.JudgeSafeguard(judgeCtx, system, prompt)
 		} else {
-			raw, err = judgeWithBackend(judgeCtx, backend, system, prompt)
+			raw, err = judgeWithBackendWithTurn(judgeCtx, backend, system, prompt, turn)
 		}
 		done <- result{raw: raw, err: err}
 	}()
@@ -245,6 +266,10 @@ func runSafeguardJudge(parentCtx context.Context, backend Backend, req anthropic
 }
 
 func judgeWithBackend(ctx context.Context, backend Backend, system, prompt string) (string, error) {
+	return judgeWithBackendWithTurn(ctx, backend, system, prompt, nil)
+}
+
+func judgeWithBackendWithTurn(ctx context.Context, backend Backend, system, prompt string, turn *protocol.Turn) (string, error) {
 	req := translate.Request{
 		Contents: []*genai.Content{
 			{Role: "user", Parts: []*genai.Part{{Text: prompt}}},
@@ -254,7 +279,15 @@ func judgeWithBackend(ctx context.Context, backend Backend, system, prompt strin
 			MaxOutputTokens:   safeguardMaxOutputTokens,
 			ResponseMIMEType:  "application/json",
 		},
-		ThinkingLevel: genai.ThinkingLevelLow,
+		ThinkingLevel:   genai.ThinkingLevelLow,
+		RequestedEffort: "low",
+		Purpose:         "safeguard",
+		Trace:           turn,
+	}
+	if turn != nil {
+		req.RequestedModel = turn.RequestedModel()
+		req.Mode = turn.Mode()
+		req.PolicyRev = turn.Policy()
 	}
 	resp, err := backend.Generate(ctx, req)
 	if err != nil {

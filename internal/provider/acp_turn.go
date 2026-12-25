@@ -2,17 +2,17 @@ package provider
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"os"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 	"google.golang.org/genai"
 
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -45,6 +45,200 @@ type acpTurn struct {
 	dropped  bool
 	attached int
 	timer    *time.Timer
+
+	// Byte budget accounting. pendingBytes, decoderBytes and replayBytes track
+	// live reservations so each can be released with an exact reason.
+	provider     *AntigravityACP
+	budget       *protocol.TurnBudget
+	budgetMu     sync.Mutex
+	pendingBytes int64
+	decoderBytes int64
+	replayBytes  int64
+	budgetClosed bool
+	budgetErr    error
+}
+
+const (
+	acpBudgetPending = "pending_chunks"
+	acpBudgetDecoder = "decoder_buffer"
+	acpBudgetReplay  = "replay_cache"
+)
+
+var errACPBudgetStop = errors.New("turn stopped by byte budget")
+
+func (t *acpTurn) reserveBudget(kind string, n int64) error {
+	if t == nil || n <= 0 {
+		return nil
+	}
+	t.budgetMu.Lock()
+	defer t.budgetMu.Unlock()
+	if t.budget == nil {
+		return nil
+	}
+	if t.budgetClosed {
+		return errACPBudgetStop
+	}
+	if err := t.budget.Reserve(kind, n); err != nil {
+		// Before rejecting, expire old finished replay caches that nobody waits
+		// for, then try once more. Eviction never blocks on shared locks.
+		if t.provider != nil {
+			t.budgetMu.Unlock()
+			t.provider.evictOldReplayCaches(n)
+			t.budgetMu.Lock()
+			if t.budgetClosed {
+				return errACPBudgetStop
+			}
+		}
+		if err2 := t.budget.Reserve(kind, n); err2 != nil {
+			return err2
+		}
+	}
+	switch kind {
+	case acpBudgetPending:
+		t.pendingBytes += n
+	case acpBudgetDecoder:
+		t.decoderBytes += n
+	case acpBudgetReplay:
+		t.replayBytes += n
+	}
+	return nil
+}
+
+func (t *acpTurn) releaseBudget(kind string, n int64, reason string) {
+	if t == nil || n <= 0 {
+		return
+	}
+	t.budgetMu.Lock()
+	defer t.budgetMu.Unlock()
+	if t.budget == nil || t.budgetClosed {
+		return
+	}
+	var tracked *int64
+	switch kind {
+	case acpBudgetPending:
+		tracked = &t.pendingBytes
+	case acpBudgetDecoder:
+		tracked = &t.decoderBytes
+	case acpBudgetReplay:
+		tracked = &t.replayBytes
+	default:
+		return
+	}
+	if n > *tracked {
+		n = *tracked
+	}
+	if n <= 0 {
+		return
+	}
+	*tracked -= n
+	t.budget.Release(kind, n, reason)
+}
+
+func (t *acpTurn) releaseAllBudget(reason string) {
+	if t == nil {
+		return
+	}
+	t.budgetMu.Lock()
+	defer t.budgetMu.Unlock()
+	if t.budget == nil || t.budgetClosed {
+		return
+	}
+	t.budgetClosed = true
+	t.pendingBytes, t.decoderBytes, t.replayBytes = 0, 0, 0
+	t.budget.ReleaseAll(reason)
+}
+
+// stopForBudget records the failed reservation and cancels the affected turn's
+// work so no further chunks are produced for it.
+func (t *acpTurn) stopForBudget(err error) error {
+	perr := protocol.Errorf(protocol.ReasonBudgetExceeded, protocol.StageStream, false, 502, "api_error",
+		fmt.Sprintf("turn byte budget exceeded; the affected turn was stopped in order and no bytes were silently dropped: %v", err))
+	t.budgetMu.Lock()
+	if t.budgetErr == nil {
+		t.budgetErr = perr
+	}
+	t.budgetMu.Unlock()
+	t.cancel(errACPBudgetStop)
+	return perr
+}
+
+func (t *acpTurn) budgetFailure() error {
+	if t == nil {
+		return nil
+	}
+	t.budgetMu.Lock()
+	defer t.budgetMu.Unlock()
+	return t.budgetErr
+}
+
+// budgetSnapshotLocked reads retained byte counters; caller must not hold t.mu
+// in a way that conflicts with budgetMu ordering (eviction only).
+func (t *acpTurn) budgetSnapshotLocked() int64 {
+	t.budgetMu.Lock()
+	defer t.budgetMu.Unlock()
+	return t.pendingBytes + t.decoderBytes + t.replayBytes
+}
+
+// evictOldReplayCaches drops the oldest finished, unattended turns' retained
+// replay caches to free global byte budget before rejecting a new allocation.
+// It uses TryLock and cleans up sessions asynchronously so the calling
+// notification goroutine is never blocked.
+func (a *AntigravityACP) evictOldReplayCaches(need int64) int64 {
+	if a == nil || need <= 0 {
+		return 0
+	}
+	if !a.turnsMu.TryLock() {
+		return 0
+	}
+	type candidate struct {
+		t       *acpTurn
+		started time.Time
+	}
+	var candidates []candidate
+	for _, t := range a.turns {
+		t.mu.Lock()
+		finished := t.finished && t.attached == 0 && !t.dropped && t.budget != nil
+		started := t.started
+		t.mu.Unlock()
+		if finished {
+			candidates = append(candidates, candidate{t: t, started: started})
+		}
+	}
+	// Oldest first.
+	for i := 1; i < len(candidates); i++ {
+		for j := i; j > 0 && candidates[j].started.Before(candidates[j-1].started); j-- {
+			candidates[j], candidates[j-1] = candidates[j-1], candidates[j]
+		}
+	}
+	var freed int64
+	for _, cand := range candidates {
+		t := cand.t
+		if a.turns[t.key] != t {
+			continue
+		}
+		delete(a.turns, t.key)
+		if t.timer != nil {
+			t.timer.Stop()
+		}
+		t.mu.Lock()
+		t.dropped = true
+		pending := t.budgetSnapshotLocked()
+		x := t.x
+		t.x = nil
+		t.answer = nil
+		t.ended = true
+		t.mu.Unlock()
+		t.releaseAllBudget("cache_evicted")
+		freed += pending
+		if x != nil {
+			go x.end(nil, false)
+		}
+		if freed >= need {
+			break
+		}
+	}
+	a.turnsMu.Unlock()
+	return freed
 }
 
 // turnEvent is one piece of a turn's answer as Claude Code receives it: reasoning text, answer text, or the final response with the tool calls, finish reason and usage.
@@ -68,35 +262,15 @@ const acpTurnLifetime = 30 * time.Minute
 const defaultTurnGrace = 2 * time.Minute
 
 // retryPickupEnvVar turns off keeping an answer for Claude Code's retry: each answer then stops when its request ends.
-const retryPickupEnvVar = "NEOSWITCH_RETRY_PICKUP"
+const retryPickupEnvVar = protocol.ReplayPickupEnv
 
 func turnGraceFromEnv() time.Duration {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(retryPickupEnvVar))) {
-	case "0", "false", "no", "off":
-		return 0
-	}
-	return defaultTurnGrace
+	return protocol.TurnReplayGrace()
 }
 
-// turnKeyFor is what makes two requests the same request: who sent it and everything that decides the answer. It leaves out the output limit and thinking level, which Claude Code's non-streaming fallback lowers (max_tokens to 64000, budget_tokens clamped), and whether the request streams.
+// turnKeyFor is what makes two requests the same request: who sent it and everything that decides the answer. See translate.ReplayKey for the compatibility/strict key contract.
 func turnKeyFor(req translate.Request) [32]byte {
-	h := sha256.New()
-	enc := json.NewEncoder(h)
-	o := req.Origin
-	_ = enc.Encode([]string{o.Session, o.Agent, o.Class, o.Kind})
-	_ = enc.Encode(o.AutoModeCheck)
-	_ = enc.Encode(req.IncludeThoughts)
-	var config genai.GenerateContentConfig
-	if req.Config != nil {
-		config = *req.Config
-	}
-	_ = enc.Encode(config.SystemInstruction)
-	_ = enc.Encode(config.Tools)
-	_ = enc.Encode(config.ToolConfig)
-	_ = enc.Encode(req.Contents)
-	var key [32]byte
-	copy(key[:], h.Sum(nil))
-	return key
+	return translate.ReplayKey(req)
 }
 
 // turnOwner is who in Claude Code sent the request: one sender waits for one answer at a time.
@@ -108,9 +282,19 @@ func turnOwner(o translate.Origin) string {
 	return owner
 }
 
+// turnOwnerForRequest uses the strict task identifier as the owner when the
+// client supplied no Claude session: two independent tasks with different
+// task IDs must never supersede each other's replayable answers.
+func turnOwnerForRequest(req translate.Request) string {
+	if req.Origin.Session == "" && acpStrict(req) && req.TaskID != "" {
+		return "task\x00" + req.TaskID
+	}
+	return turnOwner(req.Origin)
+}
+
 // attachTurn returns the turn answering req: the one already running or kept for the same request, or a new one. The caller must call detachTurn once it stops waiting.
 func (a *AntigravityACP) attachTurn(ctx context.Context, req translate.Request) *acpTurn {
-	shared := req.Origin.Session != "" && a.turnGrace > 0
+	shared := (req.Origin.Session != "" || (acpStrict(req) && req.TaskID != "")) && a.turnGrace > 0
 	key := turnKeyFor(req)
 	a.turnsMu.Lock()
 	defer a.turnsMu.Unlock()
@@ -128,7 +312,7 @@ func (a *AntigravityACP) attachTurn(ctx context.Context, req translate.Request) 
 			return t
 		}
 		// The sender moved on to another request: an answer nobody waits for anymore is cancelled now rather than after the grace.
-		owner := turnOwner(req.Origin)
+		owner := turnOwnerForRequest(req)
 		for _, old := range a.turns {
 			if old.owner == owner && old.idle() {
 				a.dropLocked(old, errTurnSuperseded)
@@ -143,10 +327,17 @@ func (a *AntigravityACP) attachTurn(ctx context.Context, req translate.Request) 
 	tctx, cancel := context.WithCancelCause(parent)
 	tctx, stop := context.WithTimeoutCause(tctx, acpTurnLifetime, errTurnTooLong)
 	t := &acpTurn{
-		key: key, owner: turnOwner(req.Origin), shared: shared,
+		key: key, owner: turnOwnerForRequest(req), shared: shared,
 		cancel:  func(cause error) { cancel(cause); stop() },
 		stopped: make(chan struct{}), started: time.Now(),
 		changed: make(chan struct{}), attached: 1,
+		provider: a, budget: req.Budget,
+	}
+	if req.Budget != nil {
+		// The provider retains and releases this budget with the turn's
+		// pending chunks, decoder buffers and replay cache, possibly past the
+		// HTTP response's grace window.
+		req.Budget.MarkManaged()
 	}
 	if shared {
 		if a.turns == nil {
@@ -199,6 +390,20 @@ func (a *AntigravityACP) dropLocked(t *acpTurn, cause error) {
 	running := !t.finished
 	t.endLocked(nil, false)
 	t.mu.Unlock()
+	reason := "turn_dropped"
+	switch cause {
+	case errTurnAbandoned:
+		reason = "grace_expired"
+	case errTurnSuperseded:
+		reason = "turn_superseded"
+	case errTurnTooLong:
+		reason = "turn_timeout"
+	default:
+		if !t.shared {
+			reason = "request_finished"
+		}
+	}
+	t.releaseAllBudget(reason)
 	if running {
 		if t.shared {
 			acpLogger.Warn("Cancelling an answer in Antigravity that no request is waiting for", "age", time.Since(t.started).Round(time.Second), "reason", cause)
@@ -222,11 +427,15 @@ func (t *acpTurn) idle() bool {
 	return t.attached == 0
 }
 
-func (t *acpTurn) add(event turnEvent) {
+func (t *acpTurn) add(event turnEvent) error {
+	if err := t.reserveBudget(acpBudgetReplay, int64(len(event.text))); err != nil {
+		return err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.events = append(t.events, event)
 	t.signalLocked()
+	return nil
 }
 
 func (t *acpTurn) signalLocked() {
@@ -250,6 +459,14 @@ func (a *AntigravityACP) fail(t *acpTurn, err error) {
 		t.signalLocked()
 		t.mu.Unlock()
 		a.turnsMu.Unlock()
+		// The failed turn will not be collected by a request; return every byte
+		// it reserved immediately so one failed turn never holds capacity.
+		reason := "turn_failed"
+		var pe *protocol.Error
+		if errors.As(err, &pe) && pe.ReasonCode == protocol.ReasonBudgetExceeded {
+			reason = "budget_exceeded"
+		}
+		t.releaseAllBudget(reason)
 		return
 	}
 	t.mu.Lock()
@@ -297,7 +514,29 @@ func (t *acpTurn) read(from int) (events []turnEvent, final *genai.GenerateConte
 // produce writes the turn's answer: it runs the request in agy, decodes the JSON envelope as the answer arrives, and repairs a malformed tool call once. Each event is decoded once, here, so every request waiting for the turn receives the same text and the same tool call ids.
 func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.Request) {
 	queue := newChunkQueue[acpChunk]()
-	pushText := func(text string) { queue.push(acpChunk{text: text}) }
+	var budgetStopped atomic.Bool
+	stopBudget := func(err error) {
+		if !budgetStopped.CompareAndSwap(false, true) {
+			return
+		}
+		perr := t.stopForBudget(err)
+		a.fail(t, perr)
+	}
+	pushChunk := func(chunk acpChunk) {
+		if budgetStopped.Load() {
+			return
+		}
+		n := int64(len(chunk.text))
+		if err := t.reserveBudget(acpBudgetPending, n); err != nil {
+			// Never append without a reservation and never block the SDK
+			// notification goroutine: stop the affected turn in order instead.
+			stopBudget(err)
+			return
+		}
+		chunk.reserved = n
+		queue.push(chunk)
+	}
+	pushText := func(text string) { pushChunk(acpChunk{text: text}) }
 	type outcome struct {
 		x         *acpExchange
 		rewrote   bool
@@ -308,41 +547,110 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 	go func() {
 		var onThought func(string)
 		if req.IncludeThoughts {
-			onThought = func(text string) { queue.push(acpChunk{thought: true, text: text}) }
+			onThought = func(text string) { pushChunk(acpChunk{thought: true, text: text}) }
 		}
-		pushReset := func() { queue.push(acpChunk{reset: true}) }
+		pushReset := func() { pushChunk(acpChunk{reset: true}) }
 		x, err := a.run(ctx, req, pushText, onThought, pushReset)
 		done <- outcome{x: x, err: err}
 	}()
 	names := answerToolNames(req)
-	decoder := envelopeDecoder{toolNames: names}
+	parseOpts := answerParseOptionsFor(req, names)
+	decoder := envelopeDecoder{toolNames: names, parseOpts: parseOpts, strict: parseOpts.strict}
+	decoderReserved := int64(0)
+	releaseDecoderBudget := func(reason string) {
+		if decoderReserved > 0 {
+			t.releaseBudget(acpBudgetDecoder, decoderReserved, reason)
+			decoderReserved = 0
+		}
+	}
+	reserveDecoder := func(n int64) bool {
+		if n <= 0 {
+			return true
+		}
+		if err := t.reserveBudget(acpBudgetDecoder, n); err != nil {
+			releaseDecoderBudget("turn_failed")
+			stopBudget(err)
+			return false
+		}
+		decoderReserved += n
+		return true
+	}
 	// repaired is set once repairToolUse has been attempted for this turn.
 	repaired := false
 	relay := func() {
 		for _, chunk := range queue.drain() {
+			reserved := chunk.reserved
+			chunk.reserved = 0
+			if budgetStopped.Load() {
+				if reserved > 0 {
+					t.releaseBudget(acpBudgetPending, reserved, "budget_stopped")
+				}
+				return
+			}
+			if reserved > 0 {
+				t.releaseBudget(acpBudgetPending, reserved, "consumed")
+			}
 			if chunk.reset {
-				decoder = envelopeDecoder{toolNames: names}
+				releaseDecoderBudget("decoder_reset")
+				decoder = envelopeDecoder{toolNames: names, parseOpts: parseOpts, strict: parseOpts.strict}
 				continue
 			}
 			if chunk.thought {
 				if chunk.text != "" {
-					t.add(turnEvent{thought: true, text: chunk.text})
+					if err := t.add(turnEvent{thought: true, text: chunk.text}); err != nil {
+						stopBudget(err)
+						return
+					}
 				}
 				continue
 			}
-			if delta := decoder.feed(chunk.text); delta != "" {
-				t.add(turnEvent{text: delta})
+			beforeLen := decoder.raw.Len()
+			delta := decoder.feed(chunk.text)
+			rawDelta := int64(decoder.raw.Len() - beforeLen)
+			if rawDelta > 0 && !reserveDecoder(rawDelta) {
+				return
+			}
+			if delta != "" {
+				if !reserveDecoder(int64(len(delta))) {
+					return
+				}
+				if err := t.add(turnEvent{text: delta}); err != nil {
+					stopBudget(err)
+					return
+				}
 			}
 		}
 	}
 	for {
+		if budgetStopped.Load() {
+			return
+		}
 		select {
 		case <-queue.ready:
 			relay()
 		case out := <-done:
 			// Every chunk is queued before the prompt returns, so draining here loses nothing.
 			relay()
+			if budgetStopped.Load() {
+				if out.x != nil {
+					out.x.end(nil, false)
+				}
+				return
+			}
+			if berr := t.budgetFailure(); berr != nil {
+				releaseDecoderBudget("turn_failed")
+				if out.x != nil {
+					out.x.end(nil, false)
+				}
+				if out.err == nil {
+					a.fail(t, berr)
+				} else {
+					a.fail(t, berr)
+				}
+				return
+			}
 			if out.err != nil {
+				releaseDecoderBudget("turn_failed")
 				// run and repairToolUse close the session and release agy when they fail.
 				a.fail(t, out.err)
 				return
@@ -353,9 +661,13 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 			if malformed := (*malformedToolUseError)(nil); errors.As(err, &malformed) && !repaired {
 				// The tool call has not reached Claude Code, so it is repaired. Text sent before it stays sent: the new answer is buffered, and finish delivers only what it adds to that text.
 				repaired = true
+				releaseDecoderBudget("decoder_repair")
 				streamed := decoder.emitted.String()
-				decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names}
+				decoder = envelopeDecoder{mode: envelopeBuffered, toolNames: names, parseOpts: parseOpts, strict: parseOpts.strict}
 				decoder.emitted.WriteString(streamed)
+				if !reserveDecoder(int64(len(streamed))) {
+					return
+				}
 				go func() {
 					rewrote, tailFixed, err := a.repairToolUse(ctx, x, req, rawAnswer, names, malformed, pushText)
 					if err != nil {
@@ -400,9 +712,22 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 				}
 			}
 			if err != nil {
+				if trace := req.Trace; trace != nil && !parseOpts.strict {
+					addACPDecoderDiagnostics(trace, &decoder)
+				}
+				releaseDecoderBudget("turn_failed")
 				x.end(nil, false)
 				a.fail(t, err)
 				return
+			}
+			if trace := req.Trace; trace != nil {
+				if decoder.repairedTail != "" {
+					trace.RecordRepair(x.lastAttemptID, "malformed_tool_envelope", "deterministic_tail:"+decoder.repairedTail, decoder.tailBefore, decoder.tailAfter)
+				}
+				if decoder.jsonBefore != "" && decoder.jsonBefore != decoder.jsonAfter {
+					trace.RecordRepair(x.lastAttemptID, "malformed_tool_envelope", "deterministic_json_strings", decoder.jsonBefore, decoder.jsonAfter)
+				}
+				addACPDecoderDiagnostics(trace, &decoder)
 			}
 			if decoder.inexactReason == "no_envelope" {
 				acpLogger.Warn("Antigravity answered without the JSON envelope; passing it on as text",
@@ -430,6 +755,7 @@ func (a *AntigravityACP) produce(ctx context.Context, t *acpTurn, req translate.
 			} else if decoder.repairedTail != "" {
 				acpLogger.Warn("Antigravity mismatched a closing bracket or brace at the end of a tool envelope; repaired locally and keeping session", "tail_fix", decoder.repairedTail)
 			}
+			releaseDecoderBudget("turn_completed")
 			t.complete(x, acpFinalResponse(parts, x.result), decoder.answer, decoder.exact)
 			return
 		}

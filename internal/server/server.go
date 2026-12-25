@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/yldm-ai/neo-switch/internal/anthropic"
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -104,11 +107,27 @@ type Config struct {
 	Model        string
 	Token        string
 	ShowThinking ShowThinkingMode
+	// TraceDir persists sanitized turn records for the trace CLI. Empty
+	// disables on-disk records unless NEOSWITCH_TRACE_DIR is set.
+	TraceDir string
+	// GlobalBudget caps bytes retained across concurrent turns. Nil uses the
+	// NEOSWITCH_GLOBAL_BYTE_BUDGET environment setting.
+	GlobalBudget *protocol.GlobalBudget
+	// replay links retries/refetches of the same request to one logical turn.
+	replay *turnReplayLedger
 }
 
 func NewHandler(config Config) http.Handler {
 	if config.Model == "" {
 		config.Model = "gemini-4-neon"
+	}
+	if config.replay == nil {
+		config.replay = newTurnReplayLedger(protocol.TurnReplayGrace())
+	}
+	unstable := newUnstableDeliveryLedger(config.replay.grace)
+	store := protocol.NewTraceStore(protocol.TraceDir(config.TraceDir, ""))
+	if config.GlobalBudget == nil {
+		config.GlobalBudget = protocol.NewGlobalBudget(protocol.GlobalByteBudgetFromEnv())
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -120,51 +139,90 @@ func NewHandler(config Config) http.Handler {
 		}}})
 	})
 	mux.HandleFunc("POST /v1/messages", func(w http.ResponseWriter, r *http.Request) {
-		request, translated, ok := decode(w, r, config)
+		decoded, ok := decodeRequest(w, r, config, store, true)
 		if !ok {
 			return
 		}
+		defer persistTrace(store, decoded.turn)
+		defer releaseTurnBudget(decoded.budget)
+		defer decoded.releaseReplay()
+		request, translated := decoded.request, decoded.translated
 		if request.MaxTokens <= 0 {
-			writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens must be greater than zero")
+			writeProtocolFailure(w, decoded.turn, protocol.Errorf(protocol.ReasonInvalidRequest, protocol.StageRequest, false, http.StatusBadRequest, "invalid_request_error", "max_tokens must be greater than zero"))
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), upstreamTimeout)
 		defer cancel()
 		if translated.WebSearch != nil {
-			searchWeb(ctx, w, config.Backend, translated, request)
+			searchWeb(ctx, w, config.Backend, translated, request, decoded.turn)
 			return
 		}
+		var deliveredActions bool
+		if decoded.guardUnstable {
+			if !unstable.claim(decoded.unstableKey) {
+				writeProtocolFailure(w, decoded.turn, protocol.Errorf(protocol.ReasonExecutionUnknown, protocol.StageDelivery, false, http.StatusConflict, "invalid_request_error",
+					"execution status pending verification: this request has no stable session or task identifier and an earlier identical request is still in flight or delivered tool actions whose execution is unverified; verify with the external executor before retrying"))
+				return
+			}
+			defer func() { unstable.release(decoded.unstableKey, deliveredActions) }()
+		}
+		onToolDelivery := func() {
+			if decoded.guardUnstable {
+				deliveredActions = true
+			}
+		}
 		if request.Stream {
-			streamMessage(ctx, r.Context(), w, config.Backend, translated, request)
+			streamMessage(ctx, r.Context(), w, config.Backend, translated, request, decoded.turn, onToolDelivery)
 			return
 		}
 		started := time.Now()
 		result, err := config.Backend.Generate(ctx, translated)
 		if err != nil {
 			logSlowAbort(r.Context(), ctx, started, translated.Origin, false, 0)
-			writeUpstreamError(w, err)
+			writeProtocolFailure(w, decoded.turn, err)
 			return
 		}
-		response, err := translate.FromGeminiWithOptions(result, request.Model, translated.IncludeThoughts)
+		response, err := translate.FromGeminiWithProtocolOptions(result, request.Model, translate.ResponseOptions{
+			IncludeThoughts: translated.IncludeThoughts,
+			Mode:            translated.Mode,
+			ToolIDScope:     translated.ToolIDScope,
+			ToolChoiceType:  translated.ToolChoiceType,
+			ToolChoiceName:  translated.ToolChoiceName,
+			Trace:           translated.Trace,
+			ToolNames:       allowedToolNames(translated),
+			ToolSchemas:     translate.ToolInputSchemas(translated.Config),
+		})
 		if err != nil {
-			writeUpstreamError(w, err)
+			writeProtocolFailure(w, decoded.turn, err)
 			return
+		}
+		if err := validateStrictEvidence(decoded.turn); err != nil {
+			writeProtocolFailure(w, decoded.turn, err)
+			return
+		}
+		recordDeliveredActions(decoded.turn, response.Content, "delivered")
+		if hasToolUse(response.Content) {
+			markExecutionUnknown(decoded.turn, "delivered")
+			onToolDelivery()
 		}
 		if len(request.Safeguards) > 0 {
-			response.SafeguardResults = evaluateSafeguards(r.Context(), config.Backend, request, toolUsesFromContent(response.Content), nil)
+			response.SafeguardResults = evaluateSafeguardsWithTurn(r.Context(), config.Backend, request, toolUsesFromContent(response.Content), nil, decoded.turn)
 		}
+		response.NeoSwitch = JSONResponseMetadata(decoded.turn, request.Model)
+		updateDiagnosticsHeader(w, decoded.turn)
 		writeJSON(w, http.StatusOK, response)
 	})
 	mux.HandleFunc("POST /v1/messages/count_tokens", func(w http.ResponseWriter, r *http.Request) {
-		_, translated, ok := decode(w, r, config)
+		decoded, ok := decodeRequest(w, r, config, nil, false)
 		if !ok {
 			return
 		}
+		defer releaseTurnBudget(decoded.budget)
 		ctx, cancel := context.WithTimeout(r.Context(), upstreamTimeout)
 		defer cancel()
-		count, err := config.Backend.CountTokens(ctx, translated)
+		count, err := config.Backend.CountTokens(ctx, decoded.translated)
 		if err != nil {
-			writeUpstreamError(w, err)
+			writeProtocolFailure(w, decoded.turn, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, anthropic.CountTokensResponse{InputTokens: count})
@@ -172,46 +230,241 @@ func NewHandler(config Config) http.Handler {
 	return requestLogger(mux)
 }
 
-// decode authenticates, parses and translates a Messages-shaped request, writing the Anthropic error response itself when any step fails.
-func decode(w http.ResponseWriter, r *http.Request, config Config) (anthropic.MessagesRequest, translate.Request, bool) {
+type decodedRequest struct {
+	request       anthropic.MessagesRequest
+	translated    translate.Request
+	turn          *protocol.Turn
+	mode          protocol.Mode
+	budget        *protocol.TurnBudget
+	releaseFn     func()
+	guardUnstable bool
+	unstableKey   [32]byte
+}
+
+func (d decodedRequest) releaseReplay() {
+	if d.releaseFn != nil {
+		d.releaseFn()
+	}
+}
+
+// releaseTurnBudget returns reserved bytes for turns that no provider took
+// ownership of. ACP turns mark the budget managed and release it when their
+// replay grace ends.
+func releaseTurnBudget(budget *protocol.TurnBudget) {
+	if budget == nil || budget.Managed() {
+		return
+	}
+	budget.ReleaseAll("request_finished")
+}
+
+func hasToolUse(content []anthropic.ContentBlock) bool {
+	for _, block := range content {
+		if block.Type == "tool_use" {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeRequest authenticates, parses, selects the protocol mode and
+// translates a Messages-shaped request, writing the Anthropic error response
+// itself when any step fails.
+func decodeRequest(w http.ResponseWriter, r *http.Request, config Config, store *protocol.TraceStore, generation bool) (decodedRequest, bool) {
 	if config.Token != "" && !authorized(r, config.Token) {
 		// Not 401: Claude Code would blame the user's Claude login. A session gets an outdated key when NeoSwitch's local state was recreated after the session applied it.
-		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "This session's NeoSwitch access key is out of date. Run /neoswitch:on to switch this session again, or run /neoswitch:off and start a new session to go back to Claude.")
-		return anthropic.MessagesRequest{}, translate.Request{}, false
+		writeProtocolFailure(w, nil, protocol.Errorf(protocol.ReasonInvalidRequest, protocol.StageRequest, false, http.StatusBadRequest, "invalid_request_error", "This session's NeoSwitch access key is out of date. Run /neoswitch:on to switch this session again, or run /neoswitch:off and start a new session to go back to Claude."))
+		return decodedRequest{}, false
 	}
 	if config.Backend == nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "NeoSwitch has no model to answer with. Run /neoswitch:login, or run /neoswitch:off to continue this session on Claude.")
-		return anthropic.MessagesRequest{}, translate.Request{}, false
+		writeProtocolFailure(w, nil, protocol.Errorf(protocol.ReasonInvalidRequest, protocol.StageRequest, false, http.StatusBadRequest, "invalid_request_error", "NeoSwitch has no model to answer with. Run /neoswitch:login, or run /neoswitch:off to continue this session on Claude."))
+		return decodedRequest{}, false
 	}
 	var request anthropic.MessagesRequest
 	body := http.MaxBytesReader(w, r.Body, 32<<20)
 	defer body.Close()
 	if err := json.NewDecoder(body).Decode(&request); err != nil {
-		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid JSON: %v", err))
-		return anthropic.MessagesRequest{}, translate.Request{}, false
+		writeProtocolFailure(w, nil, protocol.Errorf(protocol.ReasonInvalidRequest, protocol.StageRequest, false, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid JSON: %v", err)))
+		return decodedRequest{}, false
 	}
-	translated, err := translate.ToGeminiWithOptions(request, translate.Options{
-		MidConversationToolChanges: hasBetaPrefix(r.Header.Values("anthropic-beta"), "mid-conversation-tool-changes"),
-	})
-	if err != nil {
-		message := err.Error()
-		var unsupported *translate.UnsupportedError
-		if errors.As(err, &unsupported) {
-			message = unsupported.Message
-		}
-		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", message)
-		return anthropic.MessagesRequest{}, translate.Request{}, false
+	mode, modeErr := protocol.ResolveMode(r.Header.Get(protocol.ModeHeader))
+	if !generation {
+		mode = protocol.ModeCompat
+		modeErr = nil
 	}
-	translated.IncludeThoughts = config.ShowThinking.IncludeFor(request)
+	if modeErr != nil {
+		writeProtocolFailure(w, nil, protocol.Errorf(protocol.ReasonInvalidMode, protocol.StageConfig, false, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid protocol mode %q; use compat or strict", r.Header.Get(protocol.ModeHeader))))
+		return decodedRequest{}, false
+	}
 	class := r.Header.Get("X-Claude-Code-Request-Class")
-	translated.Origin = translate.Origin{
+	origin := translate.Origin{
 		Session:       r.Header.Get("X-Claude-Code-Session-Id"),
 		Class:         class,
 		Kind:          r.Header.Get("X-Claude-1p-Request-Class"),
 		Agent:         r.Header.Get("X-Claude-Code-Agent-Id"),
 		AutoModeCheck: isAutoModeCheckRequest(class, request),
 	}
-	return request, translated, true
+	purpose := requestPurpose(origin.Class, origin.Kind, origin.AutoModeCheck)
+	translated := translate.Request{}
+	turn := protocol.NewTurn(mode, protocol.PolicyRev, request.Model, requestedEffortLabel(request), purpose)
+	turn.SetStream(request.Stream)
+	turn.SetSessionRef(origin.Session)
+	var turnBudget *protocol.TurnBudget
+	if generation {
+		global := config.GlobalBudget
+		if global == nil {
+			global = protocol.NewGlobalBudget(protocol.GlobalByteBudgetFromEnv())
+		}
+		turnBudget = global.NewTurn(protocol.TurnByteBudgetFromEnv())
+		turn.SetBudget(turnBudget)
+		turnBudget.SetOnClose(func() {
+			// Provider-managed budgets (for example ACP replay grace) are
+			// released after the HTTP response; persist the final accounting
+			// asynchronously so shared notification goroutines never block on
+			// disk I/O. Unmanaged budgets are persisted synchronously by the
+			// deferred persistTrace after releaseTurnBudget.
+			if turnBudget.Managed() {
+				go persistTrace(store, turn)
+			}
+		})
+	}
+	setTraceHeaders(w, turn, mode)
+	w.Header().Set(protocol.RequestHeader, turn.RequestID())
+	approvals := protocol.ResolveApprovals(strings.Join(r.Header.Values(protocol.ApprovalsHeader), ","))
+	taskID := strings.TrimSpace(r.Header.Get(protocol.TaskHeader))
+	requiredHeader := r.Header.Values(protocol.RequiredHeader)
+	translated, err := translate.ToGeminiWithOptions(request, translate.Options{
+		MidConversationToolChanges: hasBetaPrefix(r.Header.Values("anthropic-beta"), "mid-conversation-tool-changes"),
+		Mode:                       mode,
+		PolicyRev:                  protocol.PolicyRev,
+		TaskID:                     taskID,
+		RequestedModel:             request.Model,
+		Approvals:                  approvals,
+		Trace:                      turn,
+	})
+	if err != nil {
+		writeProtocolFailure(w, turn, err)
+		releaseTurnBudget(turnBudget)
+		persistTrace(store, turn)
+		return decodedRequest{}, false
+	}
+	translated.Budget = turnBudget
+	translated.IncludeThoughts = config.ShowThinking.IncludeFor(request)
+	translated.Origin = origin
+	translated.TaskID = taskID
+	translated.Mode = mode
+	translated.PolicyRev = protocol.PolicyRev
+	translated.Trace = turn
+	translated.Approvals = approvals
+	if generation {
+		present := presentConstraints(request, translated)
+		translated.RequiredConstraints = requiredConstraints(requiredHeader)
+		if err := checkRequestConstraints(turn, mode, capabilityTable(config.Backend), translated.RequiredConstraints, present); err != nil {
+			writeProtocolFailure(w, turn, err)
+			releaseTurnBudget(turnBudget)
+			persistTrace(store, turn)
+			return decodedRequest{}, false
+		}
+	}
+	translated.ToolIDScope = toolIDScope(taskID, mode, protocol.PolicyRev, translated, origin, turn.ID())
+	releaseReplay := func() {}
+	shareable := origin.Session != "" || (mode == protocol.ModeStrict && taskID != "")
+	if generation && config.replay != nil && shareable && config.replay.grace > 0 {
+		key := translate.ReplayKey(translated)
+		sharedTurn, requestID, release := config.replay.acquire(key, turn, request.Model, request.Stream, purpose, turn.Diagnostics())
+		if sharedTurn != turn {
+			turn = sharedTurn
+			translated.Trace = turn
+			translated.ToolIDScope = toolIDScope(taskID, mode, protocol.PolicyRev, translated, origin, turn.ID())
+		}
+		releaseReplay = release
+		w.Header().Set(protocol.TraceHeader, turn.ID())
+		w.Header().Set(protocol.RequestHeader, requestID)
+		w.Header().Set(protocol.ModeHeader, string(mode))
+		w.Header().Set("X-NeoSwitch-Policy-Rev", turn.Policy())
+	}
+	guardUnstable := generation && origin.Session == "" && taskID == ""
+	var unstableKey [32]byte
+	if guardUnstable {
+		unstableKey = translate.ReplayKey(translated)
+	}
+	return decodedRequest{request: request, translated: translated, turn: turn, mode: mode, budget: turnBudget, releaseFn: releaseReplay, guardUnstable: guardUnstable, unstableKey: unstableKey}, true
+}
+
+func toolIDScope(taskID string, mode protocol.Mode, policyRev string, req translate.Request, origin translate.Origin, turnID string) string {
+	h := sha256.New()
+	if turnID != "" {
+		h.Write([]byte("turn:" + turnID + "|"))
+	}
+	if taskID != "" {
+		h.Write([]byte("task:" + taskID + "|"))
+	}
+	key := translate.ReplayKey(req)
+	h.Write(key[:])
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func allowedToolNames(req translate.Request) map[string]struct{} {
+	names := map[string]struct{}{}
+	if req.Config == nil || len(req.Config.Tools) == 0 {
+		return names
+	}
+	var allowed []string
+	if tc := req.Config.ToolConfig; tc != nil && tc.FunctionCallingConfig != nil {
+		if tc.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone {
+			return names
+		}
+		allowed = tc.FunctionCallingConfig.AllowedFunctionNames
+	}
+	for _, tool := range req.Config.Tools {
+		if tool == nil {
+			continue
+		}
+		for _, decl := range tool.FunctionDeclarations {
+			if decl == nil || decl.Name == "" {
+				continue
+			}
+			if len(allowed) == 0 || containsString(allowed, decl.Name) {
+				names[decl.Name] = struct{}{}
+			}
+		}
+	}
+	return names
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func recordDeliveredActions(turn *protocol.Turn, content []anthropic.ContentBlock, delivery string) {
+	if turn == nil {
+		return
+	}
+	var links []protocol.ToolLinkRecord
+	for _, block := range content {
+		if block.Type == "tool_use" {
+			turn.AddAction(protocol.ActionRecord{Origin: "upstream", Delivery: delivery, Result: "unknown"})
+			if delivery == "delivered" {
+				links = append(links, translate.ProtocolToolLink(block.ID, block.Name))
+			}
+		}
+	}
+	if len(links) > 0 {
+		turn.AddToolLinks(links...)
+	}
+}
+
+// decode retains the original helper shape for in-package callers/tests.
+func decode(w http.ResponseWriter, r *http.Request, config Config) (anthropic.MessagesRequest, translate.Request, bool) {
+	d, ok := decodeRequest(w, r, config, nil, true)
+	if !ok {
+		return anthropic.MessagesRequest{}, translate.Request{}, false
+	}
+	return d.request, d.translated, true
 }
 
 // isAutoModeCheckRequest reports whether a decoded Messages request matches Claude Code's client-side Auto Mode safety check (CLAUDE_CODE_AUTO_MODE_SERVER=0): an auxiliary request without tools that wraps the conversation in standalone "<transcript>\n" and "</transcript>\n" text blocks.
@@ -277,6 +530,10 @@ func upstreamStatus(err error) (int, string, string) {
 	if errors.As(err, &unavailable) {
 		return http.StatusBadRequest, "invalid_request_error", unavailable.Message
 	}
+	var unsupported *translate.UnsupportedError
+	if errors.As(err, &unsupported) {
+		return http.StatusBadRequest, "invalid_request_error", unsupported.Message
+	}
 	var retryable *translate.RetryableError
 	if errors.As(err, &retryable) {
 		return 529, "overloaded_error", retryable.Message
@@ -335,12 +592,7 @@ func invalidGeminiKey(e genai.APIError) bool {
 }
 
 func writeUpstreamError(w http.ResponseWriter, err error) {
-	status, typ, message := upstreamStatus(err)
-	if rateLimited := (*translate.RateLimitError)(nil); errors.As(err, &rateLimited) && rateLimited.Retried {
-		// Claude Code honors this on a 429: it shows the message once instead of retrying up to ten times.
-		w.Header().Set("x-should-retry", "false")
-	}
-	writeAPIError(w, status, typ, message)
+	writeProtocolFailure(w, nil, err)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -350,7 +602,30 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeAPIError(w http.ResponseWriter, status int, typ, message string) {
-	writeJSON(w, status, anthropic.ErrorResponse{Type: "error", Error: anthropic.Error{Type: typ, Message: message}})
+	reason := protocol.ReasonInvalidRequest
+	stage := protocol.StageRequest
+	retryable := status == http.StatusTooManyRequests || status == 529 || status >= 500
+	if typ == "api_error" || typ == "overloaded_error" {
+		reason = protocol.ReasonUpstreamError
+		stage = protocol.StageUpstream
+	}
+	if typ == "rate_limit_error" {
+		reason = protocol.ReasonRateLimited
+	}
+	writeAPIErrorDetails(w, status, typ, message, reason, stage, retryable)
+}
+
+func writeAPIErrorDetails(w http.ResponseWriter, status int, typ, message, reason, stage string, retryable bool) {
+	if reason != "" {
+		w.Header().Set(protocol.ReasonHeader, reason)
+	}
+	if stage != "" {
+		w.Header().Set(protocol.StageHeader, stage)
+	}
+	w.Header().Set(protocol.RetryableHeader, fmt.Sprintf("%t", retryable))
+	writeJSON(w, status, anthropic.ErrorResponse{Type: "error", Error: anthropic.Error{
+		Type: typ, Message: message, ReasonCode: reason, Stage: stage, Retryable: boolPtr(retryable),
+	}})
 }
 
 func requestLogger(next http.Handler) http.Handler {
@@ -379,7 +654,7 @@ func logSlowAbort(reqCtx, ctx context.Context, started time.Time, origin transla
 }
 
 // streamMessage relays Gemini's server-sent stream as Anthropic SSE. Nothing is written until the first Gemini chunk arrives or streamKeepaliveDelay elapses, so fast failures (and agy's ~2m20s 429 retry) keep a real HTTP status Claude Code can react to; once the SSE stream is open, periodic ping events keep the connection alive across long thinking or buffered tool-call turns, and failures are reported with an SSE error event, as Anthropic does.
-func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend Backend, req translate.Request, request anthropic.MessagesRequest) {
+func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend Backend, req translate.Request, request anthropic.MessagesRequest, turn *protocol.Turn, onToolDelivery func()) {
 	started := time.Now()
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	reqCh := make(chan struct{})
@@ -403,8 +678,12 @@ func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend B
 	defer close(reqCh)
 	defer streamCancel()
 
-	s := &sseWriter{w: w, model: request.Model, reqCtx: reqCtx, backend: backend, request: request, includeThoughts: req.IncludeThoughts}
+	s := &sseWriter{w: w, model: request.Model, reqCtx: reqCtx, backend: backend, request: request, includeThoughts: req.IncludeThoughts, turn: turn, strict: req.Mode == protocol.ModeStrict, mode: req.Mode, toolScope: req.ToolIDScope, toolNames: allowedToolNames(req), toolSchemas: translate.ToolInputSchemas(req.Config), onToolDelivery: onToolDelivery}
 	s.flusher, _ = w.(http.Flusher)
+	if turn != nil && req.Mode == protocol.ModeStrict {
+		setTraceHeaders(w, turn, req.Mode)
+	}
+	updateDiagnosticsHeader(w, turn)
 
 	var (
 		delayTimer *time.Timer
@@ -480,7 +759,7 @@ func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend B
 		if s.opened {
 			s.fail(first.err)
 		} else {
-			writeUpstreamError(w, first.err)
+			writeProtocolFailure(w, turn, first.err)
 		}
 		return
 	}
@@ -489,19 +768,23 @@ func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend B
 		if s.opened {
 			s.fail(err)
 		} else {
-			writeUpstreamError(w, err)
+			writeProtocolFailure(w, turn, err)
 		}
 		return
 	}
 	s.start(first.resp)
 	startPings()
 	if s.broken || !s.chunk(first.resp) {
+		if s.broken || reqCtx.Err() != nil {
+			markStreamDisconnected(turn, s)
+		}
 		return
 	}
 	s.chunks++
 	for {
 		item, active := pull()
 		if !active {
+			markStreamDisconnected(turn, s)
 			logSlowAbort(reqCtx, ctx, started, req.Origin, s.opened, s.chunks)
 			return
 		}
@@ -514,6 +797,9 @@ func streamMessage(ctx, reqCtx context.Context, w http.ResponseWriter, backend B
 			break
 		}
 		if !s.chunk(item.resp) || s.broken {
+			if s.broken || reqCtx.Err() != nil {
+				markStreamDisconnected(turn, s)
+			}
 			return
 		}
 		s.chunks++
@@ -536,14 +822,27 @@ type sseWriter struct {
 	includeThoughts bool
 	opened          bool
 	broken          bool
+	failed          bool
 	chunks          int
 	index           int
 	thinkingOpen    bool
 	textOpen        bool
 	hasToolUse      bool
+	sawCandidate    bool
+	hasAnswer       bool
 	refused         bool
 	finishReason    genai.FinishReason
 	usage           anthropic.Usage
+	turn            *protocol.Turn
+	strict          bool
+	mode            protocol.Mode
+	toolPending     bool
+	pending         []anthropic.ContentBlock
+	toolBlocks      []anthropic.ContentBlock
+	toolNames       map[string]struct{}
+	toolSchemas     map[string]any
+	toolScope       string
+	onToolDelivery  func()
 }
 
 func (s *sseWriter) open() {
@@ -554,6 +853,12 @@ func (s *sseWriter) open() {
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
 	h.Set("Connection", "keep-alive")
+	if s.turn != nil {
+		h.Set(protocol.TraceHeader, s.turn.ID())
+		h.Set(protocol.ModeHeader, string(s.turn.Mode()))
+		h.Set("X-NeoSwitch-Policy-Rev", s.turn.Policy())
+		updateDiagnosticsHeader(s.w, s.turn)
+	}
 	s.w.WriteHeader(http.StatusOK)
 	s.opened = true
 }
@@ -561,11 +866,15 @@ func (s *sseWriter) open() {
 func (s *sseWriter) start(first *genai.GenerateContentResponse) {
 	s.open()
 	s.usage = translate.Usage(first.UsageMetadata)
-	s.event("message_start", map[string]any{"type": "message_start", "message": map[string]any{
+	message := map[string]any{
 		"id": translate.NewMessageID(), "type": "message", "role": "assistant", "model": s.model,
 		"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
 		"usage": anthropic.Usage{InputTokens: s.usage.InputTokens, CacheReadInputTokens: s.usage.CacheReadInputTokens},
-	}})
+	}
+	if s.turn != nil {
+		message["neoswitch"] = traceInfo(s.turn, s.model)
+	}
+	s.event("message_start", map[string]any{"type": "message_start", "message": message})
 	s.event("ping", map[string]any{"type": "ping"})
 }
 
@@ -580,39 +889,36 @@ func (s *sseWriter) chunk(resp *genai.GenerateContentResponse) bool {
 		}
 		return true
 	}
+	s.sawCandidate = true
 	candidate := resp.Candidates[0]
 	if candidate.Content != nil {
-		blocks, err := translate.BlocksWithOptions(candidate.Content.Parts, s.includeThoughts)
+		blocks, err := translate.BlocksWithProtocolOptions(candidate.Content.Parts, translate.ResponseOptions{
+			IncludeThoughts: s.includeThoughts,
+			Mode:            s.mode,
+			ToolIDScope:     s.toolIDScope(),
+		})
 		if err != nil {
 			s.fail(err)
 			return false
 		}
 		for _, block := range blocks {
-			switch block.Type {
-			case "thinking":
-				if !s.thinkingOpen {
-					s.closeText()
-					s.event("content_block_start", map[string]any{"type": "content_block_start", "index": s.index, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
-					s.thinkingOpen = true
+			if (block.Type == "text" && strings.TrimSpace(block.Text) != "") || block.Type == "tool_use" {
+				s.hasAnswer = true
+			}
+			if s.strict {
+				if block.Type == "tool_use" {
+					s.toolPending = true
+					s.toolBlocks = append(s.toolBlocks, block)
 				}
-				s.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.index, "delta": map[string]any{"type": "thinking_delta", "thinking": block.Thinking}})
-			case "text":
-				if !s.textOpen {
-					s.closeThinking()
-					s.event("content_block_start", map[string]any{"type": "content_block_start", "index": s.index, "content_block": map[string]any{"type": "text", "text": ""}})
-					s.textOpen = true
+				if s.toolPending {
+					s.pending = append(s.pending, block)
+					continue
 				}
-				s.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.index, "delta": map[string]any{"type": "text_delta", "text": block.Text}})
-			case "tool_use":
-				// Gemini delivers each functionCall whole in one chunk (argument streaming is opt-in and not requested), so a tool call is emitted as one complete block and Claude Code never sees partial arguments.
-				s.closeThinking()
-				s.closeText()
-				s.hasToolUse = true
-				s.toolUses = append(s.toolUses, safeguardTool{ID: block.ID, Name: block.Name, Input: block.Input})
-				s.event("content_block_start", map[string]any{"type": "content_block_start", "index": s.index, "content_block": map[string]any{"type": "tool_use", "id": block.ID, "name": block.Name, "input": map[string]any{}}})
-				s.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.index, "delta": map[string]any{"type": "input_json_delta", "partial_json": string(block.Input)}})
-				s.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.index})
-				s.index++
+			} else if block.Type == "tool_use" {
+				s.toolBlocks = append(s.toolBlocks, block)
+			}
+			if !s.emitBlock(block) {
+				return false
 			}
 		}
 	}
@@ -620,6 +926,48 @@ func (s *sseWriter) chunk(resp *genai.GenerateContentResponse) bool {
 		s.finishReason = candidate.FinishReason
 	}
 	return true
+}
+
+func (s *sseWriter) toolIDScope() string {
+	return s.toolScope
+}
+
+func (s *sseWriter) emitBlock(block anthropic.ContentBlock) bool {
+	switch block.Type {
+	case "thinking":
+		if !s.thinkingOpen {
+			s.closeText()
+			s.event("content_block_start", map[string]any{"type": "content_block_start", "index": s.index, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
+			s.thinkingOpen = true
+		}
+		s.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.index, "delta": map[string]any{"type": "thinking_delta", "thinking": block.Thinking}})
+	case "text":
+		if !s.textOpen {
+			s.closeThinking()
+			s.event("content_block_start", map[string]any{"type": "content_block_start", "index": s.index, "content_block": map[string]any{"type": "text", "text": ""}})
+			s.textOpen = true
+		}
+		s.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.index, "delta": map[string]any{"type": "text_delta", "text": block.Text}})
+	case "tool_use":
+		// Gemini delivers each functionCall whole in one chunk (argument
+		// streaming is opt-in and not requested), so a tool call is emitted as
+		// one complete block and Claude Code never sees partial arguments.
+		s.closeThinking()
+		s.closeText()
+		s.hasToolUse = true
+		s.toolUses = append(s.toolUses, safeguardTool{ID: block.ID, Name: block.Name, Input: block.Input})
+		s.event("content_block_start", map[string]any{"type": "content_block_start", "index": s.index, "content_block": map[string]any{"type": "tool_use", "id": block.ID, "name": block.Name, "input": map[string]any{}}})
+		s.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.index, "delta": map[string]any{"type": "input_json_delta", "partial_json": string(block.Input)}})
+		s.event("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.index})
+		s.index++
+		if !s.strict {
+			recordDeliveredActions(s.turn, []anthropic.ContentBlock{block}, "delivered")
+			if s.onToolDelivery != nil {
+				s.onToolDelivery()
+			}
+		}
+	}
+	return !s.broken
 }
 
 func (s *sseWriter) closeThinking() {
@@ -642,17 +990,109 @@ func (s *sseWriter) closeText() {
 }
 
 func (s *sseWriter) finish() {
-	s.closeThinking()
-	s.closeText()
+	if s.failed {
+		return
+	}
+	// Every successful stream needs an explicit upstream terminal state. A
+	// stream that only carried usage or heartbeats, or stopped without a finish
+	// reason after prose, must never be reported as a normal completion.
+	if !s.refused && (s.finishReason == "" || s.finishReason == genai.FinishReasonUnspecified) {
+		message := "upstream stream ended after prose without an explicit terminal state; the answer is not reported as normally completed"
+		if !s.sawCandidate {
+			message = "upstream stream ended with only non-candidate chunks (such as usage); the answer is not reported as normally completed"
+		}
+		s.fail(protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, 502, "api_error", message))
+		return
+	}
 	stopReason := "refusal"
 	if !s.refused {
-		var err error
-		if stopReason, err = translate.StopReason(s.finishReason, s.hasToolUse); err != nil {
-			s.fail(err)
+		var stopErr error
+		stopReason, stopErr = translate.StopReason(s.finishReason, s.hasToolUse || len(s.toolBlocks) > 0)
+		if stopErr != nil {
+			s.fail(stopErr)
 			return
 		}
 	}
+	// A normal answer with neither text nor tool calls (including a thinking-only
+	// turn) is not a completed answer. Refusals remain refusal terminals.
+	if !s.refused && stopReason != "refusal" && !s.hasAnswer && !s.hasToolUse && len(s.toolBlocks) == 0 {
+		s.fail(protocol.Errorf(protocol.ReasonEmptyAnswer, protocol.StageTermination, false, 502, "api_error",
+			"upstream returned an empty answer (no text and no tool call); it is not reported as normally completed"))
+		return
+	}
+	if s.strict {
+		if err := validateStrictEvidence(s.turn); err != nil {
+			s.fail(err)
+			return
+		}
+		if err := translate.ValidateStrictToolTerminal(s.toolBlocks, stopReason); err != nil {
+			s.fail(err)
+			return
+		}
+		if err := translate.ValidateToolChoiceResult(s.toolBlocks, stopReason, translate.ResponseOptions{
+			Mode:           s.mode,
+			ToolChoiceType: requestToolChoiceType(s.request),
+			ToolChoiceName: requestToolChoiceName(s.request),
+			ToolNames:      s.toolNames,
+			ToolSchemas:    s.toolSchemas,
+		}); err != nil {
+			s.fail(err)
+			return
+		}
+		emittedTools := 0
+		for _, block := range s.pending {
+			if !s.emitBlock(block) {
+				// The write failed mid-batch: the block being written may have
+				// reached the client, so record it as delivered/unknown, and
+				// withhold the rest rather than claiming they were sent.
+				if block.Type == "tool_use" {
+					recordDeliveredActions(s.turn, []anthropic.ContentBlock{block}, "delivered")
+					if s.onToolDelivery != nil {
+						s.onToolDelivery()
+					}
+					emittedTools++
+				}
+				if emittedTools < len(s.toolBlocks) {
+					recordDeliveredActions(s.turn, s.toolBlocks[emittedTools:], "withheld")
+				}
+				if emittedTools > 0 {
+					markExecutionUnknown(s.turn, "delivered")
+				}
+				s.pending = nil
+				return
+			}
+			if block.Type == "tool_use" {
+				recordDeliveredActions(s.turn, []anthropic.ContentBlock{block}, "delivered")
+				if s.onToolDelivery != nil {
+					s.onToolDelivery()
+				}
+				emittedTools++
+			}
+		}
+		s.pending = nil
+		if len(s.toolBlocks) > 0 {
+			markExecutionUnknownAfterStream(s.turn, s)
+		}
+	} else if len(s.toolBlocks) > 0 {
+		markExecutionUnknownAfterStream(s.turn, s)
+	}
+	s.closeThinking()
+	s.closeText()
+	if s.failed || s.broken {
+		return
+	}
 	delta := map[string]any{"stop_reason": stopReason, "stop_sequence": nil}
+	if s.turn != nil {
+		if diags := encodeDiagnosticsField(s.turn); diags != nil {
+			delta["neoswitch_diagnostics"] = diags
+		}
+		if meta := JSONResponseMetadata(s.turn, s.model); meta != nil {
+			delta["neoswitch"] = meta
+		}
+		if s.strict {
+			delta["neoswitch_turn_id"] = s.turn.ID()
+		}
+	}
 	if len(s.request.Safeguards) > 0 {
 		judgeCtx := s.reqCtx
 		if judgeCtx == nil {
@@ -662,15 +1102,98 @@ func (s *sseWriter) finish() {
 		if len(s.toolUses) > 0 {
 			onTick = func() { s.event("ping", map[string]any{"type": "ping"}) }
 		}
-		delta["safeguard_results"] = evaluateSafeguards(judgeCtx, s.backend, s.request, s.toolUses, onTick)
+		delta["safeguard_results"] = evaluateSafeguardsWithTurn(judgeCtx, s.backend, s.request, s.toolUses, onTick, s.turn)
 	}
 	s.event("message_delta", map[string]any{"type": "message_delta", "delta": delta, "usage": s.usage})
 	s.event("message_stop", map[string]any{"type": "message_stop"})
 }
 
+func requestToolChoiceType(req anthropic.MessagesRequest) string {
+	if req.ToolChoice == nil {
+		return ""
+	}
+	return req.ToolChoice.Type
+}
+
+func requestToolChoiceName(req anthropic.MessagesRequest) string {
+	if req.ToolChoice == nil {
+		return ""
+	}
+	return req.ToolChoice.Name
+}
+
+func markStreamDisconnected(turn *protocol.Turn, s *sseWriter) {
+	if turn == nil || s == nil {
+		return
+	}
+	if s.strict {
+		// Strict mode buffers tool blocks until terminal validation. If the
+		// connection ends before they were written, they are withheld, not
+		// delivered and not execution-unknown. Blocks written during finish
+		// record their own actions before a broken connection is observed.
+		if len(s.toolBlocks) > 0 && !s.hasToolUse {
+			recordDeliveredActions(turn, s.toolBlocks, "withheld")
+			turn.AddDiagnostic(protocol.Diagnostic{
+				Code: protocol.ReasonUpstreamCancelled, Stage: protocol.StageDelivery,
+				Message:  "client connection ended before strict-mode tool blocks were written; the whole batch was withheld",
+				Severity: "warning",
+			})
+			return
+		}
+		if len(s.toolBlocks) > 0 || len(s.turnActions()) > 0 {
+			markExecutionUnknown(turn, "delivered")
+		}
+		return
+	}
+	if len(s.toolBlocks) > 0 || s.hasToolUse {
+		// Actions already written (or buffered) before the client left: their
+		// external execution state is unknown, never automatic success.
+		markExecutionUnknown(turn, "delivered")
+		return
+	}
+	if len(s.turnActions()) > 0 {
+		markExecutionUnknown(turn, "delivered")
+	}
+}
+
+func markExecutionUnknownAfterStream(turn *protocol.Turn, s *sseWriter) {
+	if turn == nil || s == nil {
+		return
+	}
+	if len(s.toolBlocks) > 0 || len(s.turnActions()) > 0 {
+		markExecutionUnknown(turn, "delivered")
+	}
+}
+
+func (s *sseWriter) turnActions() []protocol.ActionRecord {
+	if s.turn == nil {
+		return nil
+	}
+	return s.turn.Snapshot().Actions
+}
+
 func (s *sseWriter) fail(err error) {
-	_, typ, message := upstreamStatus(err)
-	s.event("error", anthropic.ErrorResponse{Type: "error", Error: anthropic.Error{Type: typ, Message: message}})
+	if s.failed {
+		return
+	}
+	s.failed = true
+	_, typ, message, reason, stage, retryable := protocolErrorDetails(err)
+	if s.turn != nil {
+		s.turn.AddDiagnostic(protocol.Diagnostic{Code: reason, Stage: stage, Message: message, Severity: "error", ReasonCode: reason, Retryable: boolPtr(retryable)})
+	}
+	// Strict mode holds tool blocks until terminal validation; a failure
+	// withholds the whole batch rather than delivering a partial batch. In
+	// compat mode blocks already written remain delivered and their execution
+	// result is unknown.
+	if s.strict && len(s.toolBlocks) > 0 {
+		recordDeliveredActions(s.turn, s.toolBlocks, "withheld")
+		s.pending = nil
+	} else if !s.strict && len(s.toolBlocks) > 0 {
+		markExecutionUnknown(s.turn, "delivered")
+	}
+	s.event("error", anthropic.ErrorResponse{Type: "error", Error: anthropic.Error{
+		Type: typ, Message: message, ReasonCode: reason, Stage: stage, Retryable: boolPtr(retryable),
+	}})
 }
 
 func (s *sseWriter) event(name string, value any) {
@@ -690,17 +1213,17 @@ func (s *sseWriter) event(name string, value any) {
 // ---- web search ----
 
 // searchWeb answers a request for Anthropic's web search server tool with the backend's own search, in the blocks that tool returns: a server_tool_use per query, a web_search_tool_result with the pages found, and the summary as text. Claude Code's WebSearch tool reads exactly these. A streamed answer starts with the first query, so Claude Code shows the search as it runs; a failure before that keeps its HTTP status.
-func searchWeb(ctx context.Context, w http.ResponseWriter, backend Backend, req translate.Request, request anthropic.MessagesRequest) {
+func searchWeb(ctx context.Context, w http.ResponseWriter, backend Backend, req translate.Request, request anthropic.MessagesRequest, turn *protocol.Turn) {
 	searcher, ok := backend.(WebSearcher)
 	if !ok {
-		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", translate.WebSearchUnsupported().Message)
+		writeProtocolFailure(w, turn, translate.WebSearchUnsupported())
 		return
 	}
 	var ids []string
 	var stream *sseWriter
 	begin := func() {
 		if stream == nil {
-			stream = &sseWriter{w: w, model: request.Model}
+			stream = &sseWriter{w: w, model: request.Model, turn: turn, strict: req.Mode == protocol.ModeStrict, mode: req.Mode, toolScope: req.ToolIDScope}
 			stream.flusher, _ = w.(http.Flusher)
 			stream.start(&genai.GenerateContentResponse{})
 		}
@@ -719,7 +1242,15 @@ func searchWeb(ctx context.Context, w http.ResponseWriter, backend Backend, req 
 			stream.fail(err)
 			return
 		}
-		writeUpstreamError(w, err)
+		writeProtocolFailure(w, turn, err)
+		return
+	}
+	if err := validateStrictEvidence(turn); err != nil {
+		if stream != nil {
+			stream.fail(err)
+			return
+		}
+		writeProtocolFailure(w, turn, err)
 		return
 	}
 	for len(ids) < len(result.Queries) {
@@ -746,6 +1277,7 @@ func searchWeb(ctx context.Context, w http.ResponseWriter, backend Backend, req 
 			ID: translate.NewMessageID(), Type: "message", Role: "assistant", Model: request.Model,
 			Content: content, StopReason: "end_turn", Usage: usage,
 			SafeguardResults: emptySafeguardResults(request),
+			NeoSwitch:        JSONResponseMetadata(turn, request.Model),
 		})
 		return
 	}
@@ -763,6 +1295,12 @@ func searchWeb(ctx context.Context, w http.ResponseWriter, backend Backend, req 
 	delta := map[string]any{"stop_reason": "end_turn", "stop_sequence": nil}
 	if sg := emptySafeguardResults(request); len(sg) > 0 {
 		delta["safeguard_results"] = sg
+	}
+	if diags := encodeDiagnosticsField(turn); diags != nil {
+		delta["neoswitch_diagnostics"] = diags
+	}
+	if meta := JSONResponseMetadata(turn, request.Model); meta != nil {
+		delta["neoswitch"] = meta
 	}
 	stream.event("message_delta", map[string]any{"type": "message_delta", "delta": delta, "usage": usage})
 	stream.event("message_stop", map[string]any{"type": "message_stop"})

@@ -2,7 +2,9 @@ package translate
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/yldm-ai/neo-switch/internal/anthropic"
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 )
 
 // Request is a translated Anthropic Messages request, ready for genai's Models.GenerateContent / GenerateContentStream / CountTokens.
@@ -25,6 +28,38 @@ type Request struct {
 	WebSearch *WebSearch
 	// Origin is who in Claude Code sent the request, empty when Claude Code did not say. Backends that keep state per conversation use it to tell the main thread from requests that share its history; the Gemini API route, which keeps none, ignores it.
 	Origin Origin
+	// Mode and PolicyRev are fixed before the turn starts. Backends and the
+	// response translator read them to enforce strict guarantees or report
+	// compatibility degradations.
+	Mode      protocol.Mode
+	PolicyRev string
+	// TaskID is an explicit logical-turn identity supplied by the workflow.
+	TaskID string
+	// RequestedModel is the client-visible model alias, distinct from the
+	// model a backend actually selects and sends.
+	RequestedModel string
+	// RequestedEffort is the effort named by the client (including budget
+	// notation); ThinkingLevel is its mapped upstream level.
+	RequestedEffort     string
+	EffortApproximate   bool
+	EffortSource        string
+	Approvals           protocol.Approvals
+	RequiredConstraints map[string]bool
+	// Trace, when non-nil, collects redacted attempt/action records.
+	Trace *protocol.Turn
+	// Purpose overrides the attempt purpose derived from the trace turn for
+	// auxiliary calls such as safeguard, search or parameter repair.
+	Purpose string
+	// Budget bounds bytes retained by this turn (pending chunks, decoder
+	// buffers, replay cache).
+	Budget *protocol.TurnBudget
+	// ToolIDScope makes response tool IDs deterministic across re-fetches of
+	// the same logical turn when set.
+	ToolIDScope string
+	// ToolChoiceType/Name preserve the client's tool_choice for final response
+	// validation, which genai's config alone cannot express for all paths.
+	ToolChoiceType string
+	ToolChoiceName string
 }
 
 // WebSearch is the configuration of a web search request.
@@ -99,14 +134,56 @@ func thinkingBudgetToLevel(budget int) genai.ThinkingLevel {
 type toolCall struct {
 	name   string
 	callID string
+	// clientID is the caller-visible tool_use id, used only for redacted mapping
+	// and diagnostics; it is never sent upstream.
+	clientID string
 	// order is the position of the call in the conversation, used to put parallel results back in call order.
 	order int
+}
+
+// internalToolID returns the stable internal/upstream call ID for a historical
+// tool_use. Calls minted by NeoSwitch carry the upstream ID; foreign client IDs
+// (for example a session started on Anthropic) get a deterministic synthetic ID
+// so calls and results pair uniquely even when two calls share a tool name.
+func internalToolID(clientID, upstreamID string) string {
+	if strings.TrimSpace(upstreamID) != "" {
+		return upstreamID
+	}
+	return "tool_ns_hist_" + protocol.Digest(clientID)[:16]
+}
+
+// ProtocolToolLink builds the redacted client/internal/upstream mapping record
+// for one tool_use block ID. Raw client and upstream tool IDs are never stored,
+// only stable digests, so generated tool blocks and replayed history produce the
+// same references.
+func ProtocolToolLink(clientID, name string) protocol.ToolLinkRecord {
+	meta := parseToolID(clientID)
+	internal := internalToolID(clientID, meta.CallID)
+	link := protocol.ToolLinkRecord{
+		ClientRef:   "client_" + protocol.Digest(clientID)[:16],
+		InternalRef: "internal_" + protocol.Digest(internal)[:16],
+		Result:      "pending",
+		Tool:        name,
+	}
+	if strings.TrimSpace(meta.CallID) != "" {
+		link.UpstreamRef = "upstream_" + protocol.Digest(meta.CallID)[:16]
+	}
+	return link
 }
 
 // Options tunes request translation for Anthropic beta features negotiated via request headers.
 type Options struct {
 	// MidConversationToolChanges enables mid-conversation-tool-changes semantics: top-level tools marked defer_loading:true stay in the catalog until activated by a role:"system" tool_addition (or tool_result tool_reference) block.
 	MidConversationToolChanges bool
+	// Mode selects compatibility or strict validation. Empty means compat.
+	Mode                protocol.Mode
+	PolicyRev           string
+	TaskID              string
+	RequestedModel      string
+	Approvals           protocol.Approvals
+	RequiredConstraints map[string]bool
+	Trace               *protocol.Turn
+	ToolIDScope         string
 }
 
 // ToGemini translates an Anthropic Messages request. It does not require max_tokens so that /v1/messages/count_tokens can reuse it; the /v1/messages handler enforces that field itself.
@@ -119,6 +196,14 @@ func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, e
 	if len(in.Messages) == 0 {
 		return Request{}, fmt.Errorf("messages must not be empty")
 	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = protocol.ModeCompat
+	}
+	policyRev := opts.PolicyRev
+	if policyRev == "" {
+		policyRev = protocol.PolicyRev
+	}
 	config := &genai.GenerateContentConfig{
 		MaxOutputTokens: int32(in.MaxTokens),
 		Temperature:     toFloat32(in.Temperature),
@@ -128,6 +213,33 @@ func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, e
 	if in.TopK != nil {
 		k := float32(*in.TopK)
 		config.TopK = &k
+	}
+
+	// Resolve requested effort separately from the mapped upstream level so
+	// the trace can distinguish missing, approximate and exact selections.
+	requestedEffort, fromBudget := "", false
+	if in.OutputConfig != nil {
+		requestedEffort = strings.ToLower(strings.TrimSpace(in.OutputConfig.Effort))
+	}
+	thinkingEnabled := in.Thinking != nil && strings.EqualFold(strings.TrimSpace(in.Thinking.Type), "enabled") && in.Thinking.BudgetTokens > 0
+	if requestedEffort == "" && thinkingEnabled {
+		fromBudget = true
+		requestedEffort = fmt.Sprintf("budget_tokens:%d", in.Thinking.BudgetTokens)
+	}
+	if mode == protocol.ModeStrict {
+		if requestedEffort == "" {
+			return Request{}, protocol.Errorf(protocol.ReasonMissingEffort, protocol.StageValidation, false, 400, "invalid_request_error", "strict mode requires an explicit output_config.effort; no request was sent")
+		}
+		if !fromBudget {
+			if _, ok := thinkingLevels[requestedEffort]; !ok {
+				return Request{}, protocol.Errorf(protocol.ReasonUnknownEffort, protocol.StageValidation, false, 400, "invalid_request_error", fmt.Sprintf("strict mode cannot satisfy unknown effort %q; no request was sent", requestedEffort))
+			}
+			if requestedEffort == "max" && !opts.Approvals.AllowsEffort("max") {
+				return Request{}, protocol.Errorf(protocol.ReasonEffortApproximationDenied, protocol.StageValidation, false, 400, "invalid_request_error", "strict mode cannot represent effort \"max\" exactly upstream (only xhigh is offered); use xhigh or approve effort:max; no request was sent")
+			}
+		} else if !opts.Approvals.AllowsEffort("budget_tokens") {
+			return Request{}, protocol.Errorf(protocol.ReasonEffortApproximationDenied, protocol.StageValidation, false, 400, "invalid_request_error", "strict mode cannot guarantee a manual thinking.budget_tokens value upstream; use output_config.effort or approve effort:budget_tokens; no request was sent")
+		}
 	}
 
 	system, err := systemInstruction(in.System)
@@ -140,7 +252,7 @@ func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, e
 	mctcActive := opts.MidConversationToolChanges || hasMidConversationToolBlocks(in.Messages)
 	var ts *toolSet
 	if search == nil {
-		ts = newToolSet()
+		ts = newToolSet(mode, opts.Trace)
 		if err := ts.seed(in.Tools, mctcActive); err != nil {
 			return Request{}, err
 		}
@@ -150,6 +262,9 @@ func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, e
 	}
 
 	calls := map[string]toolCall{}
+	resultsSeen := map[string]string{}
+	var toolLinks []protocol.ToolLinkRecord
+	linkIndex := map[string]int{}
 	var contents []*genai.Content
 	for i, message := range in.Messages {
 		if message.Role == "system" {
@@ -176,11 +291,39 @@ func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, e
 		content := &genai.Content{Role: geminiRole(message.Role)}
 		var results []toolResultSlot
 		for j, block := range blocks {
-			parts, err := blockToParts(block, message.Role, calls, ts, mctcActive)
+			if block.Type == "tool_use" {
+				if _, duplicate := calls[block.ID]; duplicate {
+					return Request{}, protocol.Errorf(protocol.ReasonDuplicateToolUseID, protocol.StageValidation, false, 400, "invalid_request_error", fmt.Sprintf("messages[%d].content[%d]: duplicate tool_use id; each call must have one definition", i, j))
+				}
+				link := ProtocolToolLink(block.ID, block.Name)
+				linkIndex[block.ID] = len(toolLinks)
+				toolLinks = append(toolLinks, link)
+			}
+			if block.Type == "tool_result" {
+				digest := toolResultDigest(block)
+				if previous, seen := resultsSeen[block.ToolUseID]; seen {
+					if previous != digest {
+						return Request{}, protocol.Errorf(protocol.ReasonConflictingToolResult, protocol.StageValidation, false, 400, "invalid_request_error", fmt.Sprintf("messages[%d].content[%d]: conflicting tool_result receipts for the same tool_use; refusing the request", i, j))
+					}
+					if opts.Trace != nil {
+						opts.Trace.AddDiagnostic(protocol.Diagnostic{Code: "duplicate_tool_result_deduplicated", Stage: protocol.StageTranslate, Message: "An exact duplicate tool_result receipt was counted once"})
+					}
+					continue
+				}
+				resultsSeen[block.ToolUseID] = digest
+			}
+			parts, err := blockToParts(block, message.Role, calls, ts, mctcActive, mode, opts.Trace)
 			if err != nil {
 				return Request{}, fmt.Errorf("messages[%d].content[%d]: %w", i, j, err)
 			}
 			if block.Type == "tool_result" {
+				if idx, ok := linkIndex[block.ToolUseID]; ok {
+					if block.IsError {
+						toolLinks[idx].Result = "error"
+					} else {
+						toolLinks[idx].Result = "ok"
+					}
+				}
 				results = append(results, toolResultSlot{index: len(content.Parts), order: calls[block.ToolUseID].order})
 			}
 			content.Parts = append(content.Parts, parts...)
@@ -194,22 +337,93 @@ func ToGeminiWithOptions(in anthropic.MessagesRequest, opts Options) (Request, e
 			contents = append(contents, content)
 		}
 	}
+	if len(toolLinks) > 0 && opts.Trace != nil {
+		opts.Trace.SetToolLinks(toolLinks)
+	}
+	if opts.Trace != nil {
+		pending := make([]toolCall, 0)
+		for id, call := range calls {
+			if _, answered := resultsSeen[id]; !answered {
+				pending = append(pending, call)
+			}
+		}
+		if len(pending) > 0 {
+			slices.SortFunc(pending, func(a, b toolCall) int { return a.order - b.order })
+			parts := make([]string, 0, 8)
+			for i, call := range pending {
+				if i == 8 {
+					parts = append(parts, fmt.Sprintf("and %d more", len(pending)-8))
+					break
+				}
+				parts = append(parts, fmt.Sprintf("#%d %s (client_ref=client_%s)", call.order+1, call.name, protocol.Digest(call.clientID)[:8]))
+			}
+			opts.Trace.AddDiagnostic(protocol.Diagnostic{
+				Code:     "tool_result_pending",
+				Stage:    protocol.StageValidation,
+				Message:  fmt.Sprintf("%d tool call(s) have no receipt yet and remain pending: %s", len(pending), strings.Join(parts, ", ")),
+				Severity: "info",
+			})
+		}
+	}
 	if len(contents) == 0 {
 		return Request{}, fmt.Errorf("messages contain no content Gemini can accept")
 	}
 	if search == nil && ts != nil {
 		config.Tools = ts.build()
-		reconcileToolConfig(config, ts)
+		reconcileToolConfig(config, ts, mode, opts.Trace)
+		if mode == protocol.ModeStrict && in.ToolChoice != nil {
+			switch in.ToolChoice.Type {
+			case "tool":
+				if _, ok := ts.active[strings.TrimSpace(in.ToolChoice.Name)]; !ok {
+					return Request{}, protocol.Errorf(protocol.ReasonToolChoiceTargetMissing, protocol.StageValidation, false, 400, "invalid_request_error", fmt.Sprintf("tool_choice requires tool %q, which is not in the effective tool definitions; no request was sent", in.ToolChoice.Name))
+				}
+			case "any":
+				if len(ts.active) == 0 {
+					return Request{}, protocol.Errorf(protocol.ReasonToolChoiceViolation, protocol.StageValidation, false, 400, "invalid_request_error", "tool_choice \"any\" requires at least one available tool; no request was sent")
+				}
+			}
+		}
 	}
-	out := Request{Contents: contents, Config: config, WebSearch: search}
-	if in.OutputConfig != nil {
-		// An unknown effort is a hint NeoSwitch cannot map, not an invalid request: newer Claude Code versions may add levels.
-		out.ThinkingLevel = thinkingLevels[strings.ToLower(strings.TrimSpace(in.OutputConfig.Effort))]
+	out := Request{Contents: contents, Config: config, WebSearch: search, Mode: mode, PolicyRev: policyRev, TaskID: opts.TaskID, Approvals: opts.Approvals, RequiredConstraints: opts.RequiredConstraints, Trace: opts.Trace, ToolIDScope: opts.ToolIDScope, RequestedEffort: requestedEffort}
+	if opts.RequestedModel != "" {
+		out.RequestedModel = opts.RequestedModel
+	} else {
+		out.RequestedModel = in.Model
 	}
-	if out.ThinkingLevel == "" && in.Thinking != nil && strings.EqualFold(strings.TrimSpace(in.Thinking.Type), "enabled") {
-		out.ThinkingLevel = thinkingBudgetToLevel(in.Thinking.BudgetTokens)
+	if in.ToolChoice != nil {
+		out.ToolChoiceType = in.ToolChoice.Type
+		out.ToolChoiceName = in.ToolChoice.Name
+	}
+	switch {
+	case fromBudget:
+		out.EffortApproximate = true
+		out.EffortSource = "approximate"
+		if thinkingEnabled {
+			out.ThinkingLevel = thinkingBudgetToLevel(in.Thinking.BudgetTokens)
+		}
+	case requestedEffort != "":
+		if level, ok := thinkingLevels[requestedEffort]; ok {
+			out.ThinkingLevel = level
+			if requestedEffort == "max" {
+				out.EffortApproximate = true
+				out.EffortSource = "approximate"
+			} else {
+				out.EffortSource = "native"
+			}
+		} else {
+			// Compatibility mode keeps unknown effort as an unmapped hint.
+			out.EffortSource = "unknown"
+		}
+	default:
+		out.EffortSource = "missing"
 	}
 	return out, nil
+}
+
+func toolResultDigest(block anthropic.ContentBlock) string {
+	payload := append([]byte(fmt.Sprintf("err=%t\n", block.IsError)), bytes.TrimSpace(block.Content)...)
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 func systemInstruction(raw json.RawMessage) (*genai.Content, error) {
@@ -339,14 +553,39 @@ type toolSet struct {
 	active  map[string]*genai.FunctionDeclaration
 	catalog map[string]anthropic.Tool
 	skipped map[string]struct{}
+	removed map[string]bool
+	mode    protocol.Mode
+	trace   *protocol.Turn
 }
 
-func newToolSet() *toolSet {
+func newToolSet(mode protocol.Mode, trace *protocol.Turn) *toolSet {
+	if mode == "" {
+		mode = protocol.ModeCompat
+	}
 	return &toolSet{
 		active:  map[string]*genai.FunctionDeclaration{},
 		catalog: map[string]anthropic.Tool{},
 		skipped: map[string]struct{}{},
+		removed: map[string]bool{},
+		mode:    mode,
+		trace:   trace,
 	}
+}
+
+func (ts *toolSet) checkDuplicateDefinition(name, label string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil
+	}
+	if _, exists := ts.catalog[name]; exists && !ts.removed[name] {
+		if ts.mode == protocol.ModeStrict {
+			return protocol.Errorf(protocol.ReasonDuplicateToolDefinition, protocol.StageValidation, false, 400, "invalid_request_error", fmt.Sprintf("%s: duplicate tool definition %q; no request was sent", label, name))
+		}
+		if ts.trace != nil {
+			ts.trace.AddDiagnostic(protocol.Diagnostic{Code: "duplicate_tool_definition_replaced", Stage: protocol.StageTranslate, Message: fmt.Sprintf("Duplicate tool definition %q was replaced by the later definition (compat mode)", name)})
+		}
+	}
+	return nil
 }
 
 func (ts *toolSet) seed(in []anthropic.Tool, mctcActive bool) error {
@@ -358,6 +597,10 @@ func (ts *toolSet) seed(in []anthropic.Tool, mctcActive bool) error {
 			}
 			continue
 		}
+		label := fmt.Sprintf("tools[%d]", i)
+		if err := ts.checkDuplicateDefinition(tool.Name, label); err != nil {
+			return err
+		}
 		if mctcActive && tool.DeferLoading {
 			if strings.TrimSpace(tool.Name) == "" {
 				return fmt.Errorf("tools[%d]: name must not be empty", i)
@@ -365,7 +608,7 @@ func (ts *toolSet) seed(in []anthropic.Tool, mctcActive bool) error {
 			ts.catalog[tool.Name] = tool
 			continue
 		}
-		decl, err := toolToDeclaration(tool, fmt.Sprintf("tools[%d]", i))
+		decl, err := toolToDeclaration(tool, label)
 		if err != nil {
 			return err
 		}
@@ -401,6 +644,7 @@ func (ts *toolSet) addReference(name string) error {
 	if err != nil {
 		return err
 	}
+	delete(ts.removed, name)
 	ts.upsert(decl)
 	return nil
 }
@@ -415,11 +659,15 @@ func (ts *toolSet) addDefinition(def *anthropic.Tool) error {
 		}
 		return nil
 	}
+	if err := ts.checkDuplicateDefinition(def.Name, "tool_addition"); err != nil {
+		return err
+	}
 	decl, err := toolToDeclaration(*def, "tool_addition")
 	if err != nil {
 		return err
 	}
 	ts.catalog[def.Name] = *def
+	delete(ts.removed, def.Name)
 	ts.upsert(decl)
 	return nil
 }
@@ -431,6 +679,9 @@ func (ts *toolSet) remove(name string) {
 	}
 	delete(ts.active, name)
 	ts.order = slices.DeleteFunc(ts.order, func(n string) bool { return n == name })
+	// A later tool_addition may redefine a removed tool (updated parameters)
+	// without that being a duplicate definition.
+	ts.removed[name] = true
 }
 
 func (ts *toolSet) activateFromToolResult(name string) error {
@@ -452,6 +703,7 @@ func (ts *toolSet) activateFromToolResult(name string) error {
 	if err != nil {
 		return err
 	}
+	delete(ts.removed, name)
 	ts.upsert(decl)
 	return nil
 }
@@ -489,12 +741,23 @@ func toolToDeclaration(tool anthropic.Tool, label string) (*genai.FunctionDeclar
 	return declaration, nil
 }
 
-// reconcileToolConfig drops toolConfig when mid-conversation tool_removal leaves no active tools or removes every tool allowed by tool_choice, preventing upstream HTTP 400s.
-func reconcileToolConfig(config *genai.GenerateContentConfig, ts *toolSet) {
+// reconcileToolConfig drops toolConfig when mid-conversation tool_removal
+// leaves no active tools or removes every tool allowed by tool_choice,
+// preventing upstream HTTP 400s. Strict mode reports the conflicting forced
+// tool instead of silently dropping the constraint.
+func reconcileToolConfig(config *genai.GenerateContentConfig, ts *toolSet, mode protocol.Mode, trace *protocol.Turn) {
 	if config.ToolConfig == nil {
 		return
 	}
 	if len(config.Tools) == 0 {
+		if config.ToolConfig.FunctionCallingConfig != nil && config.ToolConfig.FunctionCallingConfig.Mode != genai.FunctionCallingConfigModeNone {
+			if mode == protocol.ModeStrict {
+				// Caller validates any/tool after reconciliation against ts.active.
+				_ = trace
+			} else if trace != nil {
+				trace.AddDiagnostic(protocol.Diagnostic{Code: "tool_choice_dropped_no_tools", Stage: protocol.StageTranslate, Message: "tool_choice was dropped because no tool definitions remain after mid-conversation changes (compat mode)"})
+			}
+		}
 		config.ToolConfig = nil
 		return
 	}
@@ -509,6 +772,9 @@ func reconcileToolConfig(config *genai.GenerateContentConfig, ts *toolSet) {
 		}
 	}
 	if len(kept) == 0 {
+		if mode == protocol.ModeCompat && trace != nil {
+			trace.AddDiagnostic(protocol.Diagnostic{Code: "tool_choice_dropped_target_removed", Stage: protocol.StageTranslate, Message: "Forced tool_choice was dropped because its target was removed mid-conversation (compat mode)"})
+		}
 		config.ToolConfig = nil
 		return
 	}
@@ -561,7 +827,13 @@ func orderToolResults(parts []*genai.Part, slots []toolResultSlot) {
 	}
 }
 
-func blockToParts(block anthropic.ContentBlock, role string, calls map[string]toolCall, ts *toolSet, mctcActive bool) ([]*genai.Part, error) {
+func decodeJSONObject(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+func blockToParts(block anthropic.ContentBlock, role string, calls map[string]toolCall, ts *toolSet, mctcActive bool, mode protocol.Mode, trace *protocol.Turn) ([]*genai.Part, error) {
 	switch block.Type {
 	case "text":
 		if block.Text == "" {
@@ -595,24 +867,27 @@ func blockToParts(block anthropic.ContentBlock, role string, calls map[string]to
 		}
 		var args map[string]any
 		if len(block.Input) > 0 && string(block.Input) != "null" {
-			if err := json.Unmarshal(block.Input, &args); err != nil {
+			if err := decodeJSONObject(block.Input, &args); err != nil {
 				return nil, fmt.Errorf("tool_use %q input: %w", block.Name, err)
 			}
 		}
 		meta := parseToolID(block.ID)
-		calls[block.ID] = toolCall{name: block.Name, callID: meta.CallID, order: len(calls)}
+		callID := internalToolID(block.ID, meta.CallID)
+		calls[block.ID] = toolCall{name: block.Name, callID: callID, clientID: block.ID, order: len(calls)}
 		return []*genai.Part{{
-			FunctionCall:     &genai.FunctionCall{ID: meta.CallID, Name: block.Name, Args: args},
+			FunctionCall:     &genai.FunctionCall{ID: callID, Name: block.Name, Args: args},
 			ThoughtSignature: meta.Signature,
 		}}, nil
 	case "tool_result":
 		if role != "user" {
 			return nil, fmt.Errorf("tool_result is only valid in user messages")
 		}
-		call, ok := calls[block.ToolUseID]
-		if !ok {
-			return nil, fmt.Errorf("tool_result references unknown tool_use_id %q", block.ToolUseID)
+		if _, ok := calls[block.ToolUseID]; !ok {
+			return nil, protocol.Errorf(protocol.ReasonUnknownToolResult, protocol.StageValidation, false, 400, "invalid_request_error", fmt.Sprintf("tool_result references an unknown tool_use_id (client_ref=client_%s); no tool receipt was paired", protocol.Digest(block.ToolUseID)[:8]))
 		}
+		// A structurally valid partial batch is allowed: results may arrive
+		// for a subset of earlier calls and remain pending until provided.
+		call := calls[block.ToolUseID]
 		text, media, err := toolResultContent(block.Content, ts, mctcActive)
 		if err != nil {
 			return nil, fmt.Errorf("tool_result %q: %w", block.ToolUseID, err)

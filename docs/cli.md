@@ -14,12 +14,14 @@ Claude Code still runs the session, permissions, tool execution, MCP servers, sk
 | Tool calls, including parallel calls | Native Gemini function calling | Supported via JSON envelope (`tool_uses` / `tool_use`); calls arrive whole instead of streamed |
 | Multi-turn tool use and `/resume` | Supported; thought signatures are carried in the tool IDs | Supported |
 | Images | Supported | Supported when `agy` offers image input |
-| PDFs | Supported | Not supported; the model is told a file was omitted |
-| `/effort` | Sent as Gemini's thinking level; not verified against the live API, and dropped if the model rejects it | Mapped to `agy`'s thought level |
-| Token usage and `count_tokens` | Reported; `count_tokens` is estimated on the Developer API | Reported, including under 1k tokens of slim `neoswitch` agent overhead |
+| PDFs | Supported | Not supported; compatibility mode tells the model a file was omitted, strict mode rejects the request |
+| `/effort` | Sent as Gemini's thinking level; compatibility mode retries once without thinking if the model rejects it and records `effort_degraded`, with a keyed TTL rejection cache; strict mode requires an explicit effort and fails with `effort_unavailable` rather than falling back | Mapped to `agy`'s thought level; strict mode locks the level for the turn, confirms acknowledgement and never degrades |
+| Token usage and `count_tokens` | Reported; `count_tokens` is estimated on the Developer API | Reported per attempt, including under 1k tokens of slim `neoswitch` agent overhead; an attempt with missing counters is counted as unknown, not free |
 | Gemini 4 Neon access | Depends on your key or project; check with `neoswitch doctor` | Verified with a signed-in `agy` |
 
 Not supported on either path: server tools such as code execution, URL image and document sources, and replaying Claude's signed thinking blocks in conversation history. Upstream reasoning can be surfaced as Claude Code thinking blocks by setting `NEOSWITCH_SHOW_THINKING=on` (off by default). Claude Code's WebSearch works on the Antigravity route, which searches with Google ([antigravity.md](antigravity.md#web-search)), and not with a Gemini API key. `cache_control` and `context_management` are ignored. Claude Code's `/model` choice does not change the model that answers: every Google route uses `GEMINI_MODEL`, which defaults to `gemini-4-neon`. NeoSwitch never falls back to another model silently.
+
+Protocol reliability is controlled per turn. Compatibility mode is the default and preserves historical behavior while reporting omissions, approximations and repairs as diagnostics. Strict mode is selected explicitly before generation with `X-NeoSwitch-Mode: strict` or `NEOSWITCH_PROTOCOL_MODE=strict`; it validates model/effort evidence, tool batches, terminal states, attachments and required constraints, never automatically falls back to compatibility mode on retry, and records redacted turn traces. Required constraints are asserted only through `X-NeoSwitch-Required-Constraints`; `neoswitch capabilities` shows what the configured backend can honor. The full headers, reason codes, evidence, trace and budget contract is in [protocol-contract.md](protocol-contract.md). The strict-mode guarantees were verified with scripted ACP and `httptest` upstreams in this workspace; real Antigravity, Gemini and OpenAI upstream endpoints were not exercised live for them and remain unverified.
 
 The full endpoint contract is in [protocol-contract.md](protocol-contract.md), and ACP details are in [antigravity.md](antigravity.md).
 
@@ -64,6 +66,8 @@ neoswitch antigravity login     # ACP OAuth login through the official agy clien
 neoswitch antigravity login cancel  # drop a sign-in still waiting for its code; the current sign-in stays
 neoswitch antigravity probe     # verify the saved agy session without printing credentials
 neoswitch models                # list the models the credentials can use, marking the configured one
+neoswitch capabilities          # print the backend/model constraint capability table as JSON
+neoswitch trace [turn-id|list]  # list redacted turn summaries or print one redacted turn trace as JSON
 neoswitch backend [choice]      # show or choose the backend: auto, antigravity, gemini or openai
 neoswitch on [project]          # inside a Claude Code session: switch that session to Gemini
 neoswitch off [project]         # inside a Claude Code session: switch it back to Claude
@@ -150,7 +154,16 @@ Run `neoswitch off` in each project you enabled before removing NeoSwitch. To re
 | `GEMINI_MODEL` | Backend model (default: `gemini-4-neon`) |
 | `NEOSWITCH_BACKGROUND_MODEL` | Antigravity route only. The model for Claude Code's prompt suggestions and session titles, which read the conversation without building on it (default: first offered of `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`). `main` keeps them on `GEMINI_MODEL`. Without this variable, a `GEMINI_MODEL` other than the default keeps them on that model too. A model the account's plan does not offer falls back to `GEMINI_MODEL` ([antigravity.md](antigravity.md#background-requests)) |
 | `NEOSWITCH_SAFEGUARD` | Set to `off`, `0`, `false` or `no` to disable NeoSwitch's built-in Auto Mode safety classifier (`safeguard_results`) |
-| `NEOSWITCH_RETRY_PICKUP` | Set to `off`, `0`, `false` or `no` to end each Antigravity answer when its request ends, instead of keeping it for 2 minutes so Claude Code's retry of the request continues it (docs/antigravity.md) |
+| `NEOSWITCH_RETRY_PICKUP` | Duration to keep an Antigravity answer for a retry to pick up, or `off`/`0`/`false`/`no` to end each answer when its request ends (default: `2m`; docs/antigravity.md) |
+| `NEOSWITCH_PROTOCOL_MODE` | Default protocol mode for generation requests: `compat` (default) or `strict`; `X-NeoSwitch-Mode` overrides it per request. Strict is fixed for the turn and never automatically falls back to compat |
+| `NEOSWITCH_STRICT_APPROVALS` | Comma-separated approved strict approximations: `effort:max`, `effort:budget_tokens`; merged with `X-NeoSwitch-Approvals` |
+| `NEOSWITCH_TRACE_DIR` | Directory for redacted turn traces (default: `<state dir>/traces`); the CLI and in-process proxy use the same resolution |
+| `NEOSWITCH_THINKING_REJECT_TTL` | How long Gemini compatibility mode remembers a rejected thinking level before probing upstream again (default: `10m`; `0` disables the cache) |
+| `NEOSWITCH_AUXILIARY_PURPOSES` | Comma-separated auxiliary purposes allowed to use configured auxiliary models (empty means unrestricted; safety purposes are never disabled and fall back to the main model) |
+| `NEOSWITCH_AUXILIARY_MODELS` | Comma-separated auxiliary models; empty means unrestricted |
+| `NEOSWITCH_AUXILIARY_FALLBACKS` | Comma-separated fallback models allowed for auxiliary/search calls; strict denies when a restricted call has no allowed fallback |
+| `NEOSWITCH_TURN_BYTE_BUDGET` | Per-turn retained-byte budget for pending chunks, decoder buffers and replay caches (default: 64 MiB; accepts byte counts and Ki/Mi/Gi suffixes) |
+| `NEOSWITCH_GLOBAL_BYTE_BUDGET` | Daemon-wide retained-byte budget (default: 256 MiB; reaching the limit exactly is allowed, one byte over is rejected) |
 | `NEOSWITCH_SAFEGUARD_MODEL` | Antigravity route only. The model for Auto Mode safety classification (default: `NEOSWITCH_BACKGROUND_MODEL` or first offered of `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.8-flash`, falling back to `GEMINI_MODEL`) |
 | `NEOSWITCH_SHOW_THINKING` | Show the model's reasoning as Claude Code thinking blocks: `off` (default), `on` (also `1`, `true`, `yes`, `auto`; not when the request disables thinking) or `always` |
 | `GEMINI_BASE_URL` | Gemini API base URL |

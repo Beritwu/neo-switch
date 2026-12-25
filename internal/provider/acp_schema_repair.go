@@ -579,7 +579,12 @@ func repairMultiCallArray(work string, arrayOpen int, trailingText string, shape
 			return "", 0, 0, false, "", nil, "nested call boundary", false
 		}
 		shape, hasShape := shapes[name]
-		var (repairedBody string; seen []string; n int; reason string)
+		var (
+			repairedBody string
+			seen         []string
+			n            int
+			reason       string
+		)
 		if hasShape {
 			repairedBody, seen, n, reason = repairInputBody(elemBody, shape)
 			if reason != "" {

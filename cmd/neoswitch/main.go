@@ -39,6 +39,10 @@ func main() {
 		err = claude(os.Args[2:])
 	case "antigravity":
 		err = antigravity(os.Args[2:])
+	case "trace":
+		err = traceCommand(os.Args[2:], os.Stdout)
+	case "capabilities":
+		err = capabilitiesCommand()
 	case "doctor":
 		err = doctor()
 	case "models":
@@ -180,7 +184,7 @@ func claude(args []string) error {
 		_ = listener.Close()
 		return err
 	}
-	handler := server.NewHandler(server.Config{Backend: backend, Model: model, Token: token, ShowThinking: server.ShowThinkingFromEnv()})
+	handler := server.NewHandler(server.Config{Backend: backend, Model: model, Token: token, ShowThinking: server.ShowThinkingFromEnv(), TraceDir: configuredTraceDir()})
 	httpServer := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = httpServer.Serve(listener) }()
 	defer func() { _ = httpServer.Shutdown(context.Background()) }()
@@ -211,7 +215,7 @@ func serveWithListener(backend server.Backend, model, listen, token string) erro
 	}
 	defer listener.Close()
 	showThinking := server.ShowThinkingFromEnv()
-	httpServer := &http.Server{Handler: server.NewHandler(server.Config{Backend: backend, Model: model, Token: token, ShowThinking: showThinking}), ReadHeaderTimeout: 10 * time.Second}
+	httpServer := &http.Server{Handler: server.NewHandler(server.Config{Backend: backend, Model: model, Token: token, ShowThinking: showThinking, TraceDir: configuredTraceDir()}), ReadHeaderTimeout: 10 * time.Second}
 	if showThinking != server.ThinkingOff {
 		fmt.Fprintf(os.Stderr, "NeoSwitch listening on http://%s (model %s, show_thinking=%s)\n", listener.Addr(), model, showThinking)
 	} else {
@@ -328,6 +332,8 @@ Usage:
   neoswitch backend [auto|antigravity|gemini|openai]  show or choose the upstream (openai is opt-in and experimental)
   neoswitch doctor                            check that the credentials can use the model
   neoswitch models                            list the models the credentials can use (* = configured)
+  neoswitch trace [turn-id]                   show one redacted turn record (or list recent turns)
+  neoswitch capabilities                      show how this backend carries request constraints
   neoswitch version                           print the NeoSwitch version
 
 Environment:
@@ -346,5 +352,9 @@ Environment:
   NEOSWITCH_SAFEGUARD_MODEL  Antigravity model for Auto Mode safety checks (default: background model, or GEMINI_MODEL)
   NEOSWITCH_LISTEN     serve listen address (default: 127.0.0.1:8080)
   NEOSWITCH_AUTH_TOKEN token for standalone serve, required off loopback
-  NEOSWITCH_SHOW_THINKING  emit Anthropic thinking blocks: off (default), on (respects thinking.type=disabled), or always`)
+  NEOSWITCH_SHOW_THINKING  emit Anthropic thinking blocks: off (default), on (respects thinking.type=disabled), or always
+  NEOSWITCH_PROTOCOL_MODE  compat (default) or strict; strict refuses to start a turn when a required guarantee cannot be provided
+  NEOSWITCH_STRICT_APPROVALS  comma-separated approvals for strict mode, for example effort:max
+  NEOSWITCH_TRACE_DIR      directory for redacted turn records (default: <state dir>/traces in the daemon)
+  NEOSWITCH_TURN_BYTE_BUDGET / NEOSWITCH_GLOBAL_BYTE_BUDGET  per-turn and global retained-byte budgets`)
 }

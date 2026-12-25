@@ -19,6 +19,7 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	"google.golang.org/genai"
 
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/translate"
 )
 
@@ -51,26 +52,76 @@ func NewOpenAIFromEnv() (*OpenAI, error) {
 	return &OpenAI{client: openai.NewClient(opts...), Model: model, key: key}, nil
 }
 
+// ProtocolCapabilities declares how the OpenAI Responses path carries request constraints.
+func (o *OpenAI) ProtocolCapabilities() protocol.CapabilityTable {
+	return protocol.CapabilityTable{
+		protocol.ConstraintMaxTokens:        {Level: protocol.SupportNative, Note: "max_output_tokens"},
+		protocol.ConstraintStopSequences:    {Level: protocol.SupportUnsupported, Note: "the Responses API has no stop_sequences equivalent"},
+		protocol.ConstraintSampling:         {Level: protocol.SupportApproximate, Note: "temperature and top_p are forwarded; top_k is not representable"},
+		protocol.ConstraintStructuredOutput: {Level: protocol.SupportUnsupported, Note: "output_config.format is not translated to structured outputs"},
+		protocol.ConstraintParallelToolUse:  {Level: protocol.SupportUnsupported, Note: "parallel_tool_calls is not set"},
+		protocol.ConstraintSearchDomains:    {Level: protocol.SupportUnsupported, Note: "the OpenAI path does not run server-side web search"},
+	}
+}
+
+func (o *OpenAI) checkEffort(req translate.Request) error {
+	if req.RequestedEffort == "" {
+		return nil
+	}
+	if req.Mode == protocol.ModeStrict {
+		message := fmt.Sprintf("strict mode requested effort %q but the OpenAI path does not send reasoning effort; no request was sent", req.RequestedEffort)
+		if req.Trace != nil {
+			req.Trace.AddDiagnostic(protocol.Diagnostic{Code: protocol.ReasonEffortUnavailable, Stage: protocol.StageValidation, Message: message, Severity: "error", ReasonCode: protocol.ReasonEffortUnavailable, Retryable: boolValue(false)})
+		}
+		return protocol.Errorf(protocol.ReasonEffortUnavailable, protocol.StageValidation, false, http.StatusBadRequest, "invalid_request_error", message)
+	}
+	if req.Trace != nil {
+		req.Trace.AddDiagnostic(protocol.Diagnostic{Code: protocol.ReasonEffortDegraded, Stage: protocol.StageValidation, Message: fmt.Sprintf("requested effort %q was not sent on the OpenAI path (compatibility mode)", req.RequestedEffort), Severity: "warning", ReasonCode: protocol.ReasonEffortDegraded, Retryable: boolValue(false)})
+	}
+	return nil
+}
+
 func (o *OpenAI) Generate(ctx context.Context, req translate.Request) (*genai.GenerateContentResponse, error) {
+	if err := o.checkEffort(req); err != nil {
+		return nil, err
+	}
 	params, err := o.params(req)
 	if err != nil {
 		return nil, err
 	}
+	_, update := recordProviderAttempt(req, "openai", "", "", "", o.Model, "default")
 	resp, err := o.client.Responses.New(ctx, params)
 	if err != nil {
-		return nil, o.upstreamError(err)
+		err = o.upstreamError(err)
+		markAttemptError(update, err)
+		return nil, err
 	}
-	return o.fromResponse(resp)
+	result, err := o.fromResponse(resp, req.Mode == protocol.ModeStrict)
+	if err != nil {
+		markAttemptError(update, err)
+		return nil, err
+	}
+	applyResponseEvidence(req, o.Model, update, result, nil, "")
+	if result != nil && result.ModelVersion != "" {
+		reported := normalizeReportedModel(result.ModelVersion)
+		update(func(a *protocol.AttemptRecord) { a.ReportedModel = modelOrUnknown(reported) })
+	}
+	return result, nil
 }
 
 // Stream relays the Responses API event stream as genai chunks: each text delta becomes a text chunk, each function call is emitted whole once its output item is done, and the terminal event carries the finish reason and usage. Nothing is yielded before the first content event, so a request that fails up front keeps its HTTP status.
 func (o *OpenAI) Stream(ctx context.Context, req translate.Request) iter.Seq2[*genai.GenerateContentResponse, error] {
 	return func(yield func(*genai.GenerateContentResponse, error) bool) {
+		if err := o.checkEffort(req); err != nil {
+			yield(nil, err)
+			return
+		}
 		params, err := o.params(req)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
+		_, update := recordProviderAttempt(req, "openai", "", "", "", o.Model, "default")
 		stream := o.client.Responses.NewStreaming(ctx, params)
 		defer stream.Close()
 		refused := false
@@ -79,47 +130,100 @@ func (o *OpenAI) Stream(ctx context.Context, req translate.Request) iter.Seq2[*g
 			switch event.Type {
 			case "response.output_text.delta":
 				if delta := event.AsResponseOutputTextDelta().Delta; delta != "" && !yield(partChunk(&genai.Part{Text: delta}), nil) {
+					applyResponseEvidence(req, o.Model, update, nil, nil, "")
+					update(func(a *protocol.AttemptRecord) {
+						a.Termination = "cancelled"
+						a.ReasonCode = protocol.ReasonUpstreamCancelled
+					})
 					return
 				}
 			case "response.refusal.delta":
 				refused = true
 				if delta := event.AsResponseRefusalDelta().Delta; delta != "" && !yield(partChunk(&genai.Part{Text: delta}), nil) {
+					applyResponseEvidence(req, o.Model, update, nil, nil, "")
+					update(func(a *protocol.AttemptRecord) {
+						a.Termination = "cancelled"
+						a.ReasonCode = protocol.ReasonUpstreamCancelled
+					})
 					return
 				}
 			case "response.output_item.done":
 				part, err := outputItemPart(event.AsResponseOutputItemDone().Item)
 				if err != nil {
+					markAttemptError(update, err)
 					yield(nil, err)
 					return
 				}
 				if part != nil && !yield(partChunk(part), nil) {
+					applyResponseEvidence(req, o.Model, update, nil, nil, "")
+					update(func(a *protocol.AttemptRecord) {
+						a.Termination = "cancelled"
+						a.ReasonCode = protocol.ReasonUpstreamCancelled
+					})
 					return
 				}
 			case "response.completed", "response.incomplete", "response.failed":
 				// The three terminal events share one shape; AsResponseCompleted only selects the response field.
 				final := event.AsResponseCompleted().Response
-				reason, err := o.finishReason(&final, refused)
+				reason, err := o.finishReason(&final, refused, req.Mode == protocol.ModeStrict)
 				if err != nil {
+					markAttemptError(update, err)
 					yield(nil, err)
 					return
 				}
-				yield(&genai.GenerateContentResponse{
+				chunk := &genai.GenerateContentResponse{
 					Candidates:    []*genai.Candidate{{FinishReason: reason}},
 					UsageMetadata: openAIUsage(final.Usage),
 					ModelVersion:  final.Model,
-				}, nil)
+				}
+				recorded := genaiUsageRecord(chunk.UsageMetadata, "upstream")
+				if chunk.UsageMetadata == nil || (chunk.UsageMetadata.PromptTokenCount == 0 && chunk.UsageMetadata.CandidatesTokenCount == 0 && chunk.UsageMetadata.ThoughtsTokenCount == 0 && chunk.UsageMetadata.TotalTokenCount == 0) {
+					recorded = protocol.NormalizeUsage(0, 0, 0, false, false, false, protocol.Unknown)
+				}
+				update(func(a *protocol.AttemptRecord) {
+					a.ReportedModel = modelOrUnknown(normalizeReportedModel(final.Model))
+					if a.ReportedModel != protocol.Unknown {
+						a.ModelEvidenceSource = "provider_request+upstream_response"
+					}
+					a.Termination = genaiTermination(reason)
+					a.Usage = recorded
+					if recorded.Source != "" {
+						a.UsageSource = recorded.Source
+					}
+				})
+				if d := modelMismatchDiagnostic(o.Model, normalizeReportedModel(final.Model)); d != nil && req.Trace != nil {
+					req.Trace.AddDiagnostic(*d)
+				}
+				yield(chunk, nil)
 				return
 			case "error":
 				e := event.AsError()
-				yield(nil, o.responseError(e.Code, e.Message))
+				err := o.responseError(e.Code, e.Message)
+				markAttemptError(update, err)
+				yield(nil, err)
 				return
 			}
 		}
 		if err := stream.Err(); err != nil {
-			yield(nil, o.upstreamError(err))
+			err = o.upstreamError(err)
+			markAttemptError(update, err)
+			yield(nil, err)
 			return
 		}
-		yield(nil, &translate.UpstreamError{Reason: "OpenAI stream ended before the response completed"})
+		if req.Mode == protocol.ModeStrict {
+			err = protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, http.StatusBadGateway, "api_error",
+				"strict mode requires an explicit upstream terminal event; the OpenAI stream ended before the response completed")
+			update(func(a *protocol.AttemptRecord) {
+				a.Termination = "missing_terminal"
+				a.ReasonCode = protocol.ReasonMissingTerminal
+				a.Usage = protocol.NormalizeUsage(0, 0, 0, false, false, false, protocol.Unknown)
+				a.UsageSource = protocol.Unknown
+			})
+		} else {
+			err = &translate.UpstreamError{Reason: "OpenAI stream ended before the response completed"}
+			markAttemptError(update, err)
+		}
+		yield(nil, err)
 	}
 }
 
@@ -432,7 +536,7 @@ func openAIToolChoice(config *genai.ToolConfig) (responses.ToolChoiceOptions, st
 }
 
 // fromResponse converts a complete Responses API result into one genai candidate.
-func (o *OpenAI) fromResponse(resp *responses.Response) (*genai.GenerateContentResponse, error) {
+func (o *OpenAI) fromResponse(resp *responses.Response, strict bool) (*genai.GenerateContentResponse, error) {
 	content := &genai.Content{Role: genai.RoleModel}
 	refused := false
 	for _, item := range resp.Output {
@@ -460,7 +564,7 @@ func (o *OpenAI) fromResponse(resp *responses.Response) (*genai.GenerateContentR
 			content.Parts = append(content.Parts, part)
 		}
 	}
-	reason, err := o.finishReason(resp, refused)
+	reason, err := o.finishReason(resp, refused, strict)
 	if err != nil {
 		return nil, err
 	}
@@ -479,8 +583,10 @@ func outputItemPart(item responses.ResponseOutputItemUnion) (*genai.Part, error)
 	case "function_call":
 		call := item.AsFunctionCall()
 		var args map[string]any
-		if strings.TrimSpace(call.Arguments) != "" {
-			if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+		if trimmed := strings.TrimSpace(call.Arguments); trimmed != "" {
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			if err := dec.Decode(&args); err != nil {
 				return nil, &translate.UpstreamError{Reason: fmt.Sprintf("OpenAI returned malformed arguments for function %q", call.Name)}
 			}
 		}
@@ -490,8 +596,8 @@ func outputItemPart(item responses.ResponseOutputItemUnion) (*genai.Part, error)
 	}
 }
 
-// finishReason maps the response status onto the genai finish reasons the server already understands: completed -> STOP (SAFETY when the model refused), incomplete for max_output_tokens -> MAX_TOKENS, incomplete for content_filter -> SAFETY. A failed response becomes an error with an HTTP-like status.
-func (o *OpenAI) finishReason(resp *responses.Response, refused bool) (genai.FinishReason, error) {
+// finishReason maps the response status onto the genai finish reasons the server already understands: completed -> STOP (SAFETY when the model refused), incomplete for max_output_tokens -> MAX_TOKENS, incomplete for content_filter -> SAFETY. A failed response becomes an error with an HTTP-like status. Strict mode reports a response without a recognized terminal status as missing_terminal instead of treating it as a normal completion.
+func (o *OpenAI) finishReason(resp *responses.Response, refused, strict bool) (genai.FinishReason, error) {
 	switch resp.Status {
 	case responses.ResponseStatusCompleted:
 		if refused {
@@ -505,9 +611,17 @@ func (o *OpenAI) finishReason(resp *responses.Response, refused bool) (genai.Fin
 		case "content_filter":
 			return genai.FinishReasonSafety, nil
 		}
+		if strict {
+			return "", protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, http.StatusBadGateway, "api_error",
+				fmt.Sprintf("strict mode requires a recognized upstream terminal status; OpenAI returned an incomplete response with reason %q", resp.IncompleteDetails.Reason))
+		}
 		return "", &translate.UpstreamError{Reason: "OpenAI stopped the response early: " + resp.IncompleteDetails.Reason}
 	case responses.ResponseStatusFailed:
 		return "", o.responseError(string(resp.Error.Code), resp.Error.Message)
+	}
+	if strict {
+		return "", protocol.Errorf(protocol.ReasonMissingTerminal, protocol.StageTermination, false, http.StatusBadGateway, "api_error",
+			fmt.Sprintf("strict mode requires an explicit upstream terminal status; OpenAI returned status %q", resp.Status))
 	}
 	return "", &translate.UpstreamError{Reason: fmt.Sprintf("OpenAI returned a response with status %q", resp.Status)}
 }

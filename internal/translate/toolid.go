@@ -2,8 +2,11 @@ package translate
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"google.golang.org/genai"
@@ -22,6 +25,32 @@ type toolCallMeta struct {
 // newToolID returns an Anthropic-compatible ID (only [A-Za-z0-9_-]) that embeds the call's thought signature and Gemini call ID.
 func newToolID(signature []byte, callID string) string {
 	payload, _ := json.Marshal(toolCallMeta{Nonce: rand.Text(), Signature: signature, CallID: callID})
+	return toolIDPrefix + base64.RawURLEncoding.EncodeToString(payload)
+}
+
+// newToolIDScoped derives the nonce from a logical-turn scope plus the call's
+// identity so streaming, non-streaming and re-fetched copies of the same turn
+// expose the same external tool ID, while separate turns and distinct calls
+// with identical arguments still get different IDs.
+func newToolIDScoped(scope string, index int, signature []byte, callID, name string, args map[string]any) string {
+	if strings.TrimSpace(scope) == "" {
+		return newToolID(signature, callID)
+	}
+	encodedArgs, _ := json.Marshal(args)
+	h := sha256.New()
+	h.Write([]byte(scope))
+	h.Write([]byte{0})
+	h.Write(signature)
+	h.Write([]byte{0})
+	h.Write([]byte(callID))
+	h.Write([]byte{0})
+	h.Write([]byte(name))
+	h.Write([]byte{0})
+	fmt.Fprintf(h, "%d", index)
+	h.Write([]byte{0})
+	h.Write(encodedArgs)
+	nonce := hex.EncodeToString(h.Sum(nil)[:16])
+	payload, _ := json.Marshal(toolCallMeta{Nonce: nonce, Signature: signature, CallID: callID})
 	return toolIDPrefix + base64.RawURLEncoding.EncodeToString(payload)
 }
 

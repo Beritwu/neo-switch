@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -100,6 +101,18 @@ type acpSession struct {
 	tailFixKind string
 	// model is the model that answers the session; a request continues only a session of the model it asks for.
 	model string
+	// modelAck is the model value the upstream returned in the last
+	// session/set_config_option acknowledgement, when it reported one.
+	modelAck string
+	// levelAck is the thought level the upstream acknowledged in its last
+	// session/set_config_option response, when it reported one.
+	levelAck acp.SessionConfigValueId
+	// protocolKey identifies the mode/policy/constraint configuration under
+	// which the session's stored history was written; strict reuse requires an
+	// identical key.
+	protocolKey string
+	// explicitOwner is true when Claude Code identified who sent the request.
+	explicitOwner bool
 	// owner is the owner of the request the session answered last (originRole), "" when Claude Code did not say.
 	owner string
 	// ccSession is the Claude Code session ID (Origin.Session), used to refresh an idle main session while its subagents or workflows are active.
@@ -155,14 +168,134 @@ func (s *acpSession) toolCallCount() int {
 	return n
 }
 
+// historyKeyOptions selects strict history normalization. In strict mode tool
+// call arguments are part of the key, except values provably equal to defaults
+// declared by the current tool definitions.
+type historyKeyOptions struct {
+	strict bool
+	decls  map[string]*genai.FunctionDeclaration
+}
+
+func historyKeyOptionsFor(req translate.Request) historyKeyOptions {
+	if !acpStrict(req) {
+		return historyKeyOptions{}
+	}
+	opts := historyKeyOptions{strict: true, decls: map[string]*genai.FunctionDeclaration{}}
+	if req.Config != nil {
+		for _, tool := range req.Config.Tools {
+			if tool == nil {
+				continue
+			}
+			for _, decl := range tool.FunctionDeclarations {
+				if decl != nil && decl.Name != "" {
+					opts.decls[decl.Name] = decl
+				}
+			}
+		}
+	}
+	return opts
+}
+
+func declSchemaMap(decl *genai.FunctionDeclaration) map[string]any {
+	if decl == nil {
+		return nil
+	}
+	raw, err := json.Marshal(decl.ParametersJsonSchema)
+	if decl.ParametersJsonSchema != nil && err == nil {
+		var out map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&out) == nil && out != nil {
+			return out
+		}
+	}
+	raw, err = json.Marshal(decl.Parameters)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&out) != nil {
+		return nil
+	}
+	return out
+}
+
+func jsonValuesEqual(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if bytes.Equal(ab, bb) {
+		return true
+	}
+	var av, bv any
+	da := json.NewDecoder(bytes.NewReader(ab))
+	da.UseNumber()
+	_ = da.Decode(&av)
+	db := json.NewDecoder(bytes.NewReader(bb))
+	db.UseNumber()
+	_ = db.Decode(&bv)
+	ab2, errA := json.Marshal(av)
+	bb2, errB := json.Marshal(bv)
+	return errA == nil && errB == nil && bytes.Equal(ab2, bb2)
+}
+
+func pruneSchemaDefaults(value any, schema map[string]any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		props, _ := schema["properties"].(map[string]any)
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			ps, ok := props[k].(map[string]any)
+			if !ok {
+				out[k] = item
+				continue
+			}
+			if def, has := ps["default"]; has && jsonValuesEqual(item, def) {
+				continue
+			}
+			out[k] = pruneSchemaDefaults(item, ps)
+		}
+		return out
+	case []any:
+		if items, ok := schema["items"].(map[string]any); ok {
+			out := make([]any, len(v))
+			for i, item := range v {
+				out[i] = pruneSchemaDefaults(item, items)
+			}
+			return out
+		}
+	}
+	return value
+}
+
+func strictHistoryCallArgs(name string, args map[string]any, decls map[string]*genai.FunctionDeclaration) string {
+	normalized := args
+	if decl, ok := decls[name]; ok {
+		if schema := declSchemaMap(decl); schema != nil {
+			if pruned, ok := pruneSchemaDefaults(args, schema).(map[string]any); ok {
+				normalized = pruned
+			}
+		}
+	}
+	return canonicalJSON(normalized)
+}
+
 // historyKeys identifies every prefix of a conversation: keys[m] is the key of contents[:m]. A key covers what reaches the model: the text of each message, its attachments, its tool calls by ID and name, and its tool results with their IDs. Thought signatures, Claude Code's cache markers and the split of a text into blocks do not matter, so a model turn hashes the same whether NeoSwitch built it from agy's answer or translated it from the copy Claude Code sends back.
 func historyKeys(contents []*genai.Content) []string {
+	return historyKeysWithOptions(contents, historyKeyOptions{})
+}
+
+func historyKeysWithOptions(contents []*genai.Content, opts historyKeyOptions) []string {
 	h := sha256.New()
 	keys := make([]string, 0, len(contents)+1)
 	keys = append(keys, hex.EncodeToString(h.Sum(nil)))
 	for _, content := range contents {
 		if content != nil {
-			writeContent(h, content)
+			writeContentWithOptions(h, content, opts)
 		}
 		keys = append(keys, hex.EncodeToString(h.Sum(nil)))
 	}
@@ -176,6 +309,10 @@ func historyKey(contents []*genai.Content) string {
 }
 
 func writeContent(h hash.Hash, content *genai.Content) {
+	writeContentWithOptions(h, content, historyKeyOptions{})
+}
+
+func writeContentWithOptions(h hash.Hash, content *genai.Content, opts historyKeyOptions) {
 	writeField(h, "role", string(content.Role))
 	var text strings.Builder
 	flush := func() {
@@ -197,12 +334,20 @@ func writeContent(h hash.Hash, content *genai.Content) {
 			writeBlob(h, part.InlineData.MIMEType, part.InlineData.Data)
 		}
 		if call := part.FunctionCall; call != nil {
-			// A call is identified by its ID, which is unique, and not by its input: Claude Code sends back the input as its tool read it, not as the model wrote it. Its Edit tool, for one, adds "replace_all": false, so keying on the input loses the session after every edit.
-			args := ""
-			if call.ID == "" {
-				args = canonicalJSON(call.Args)
+			if opts.strict {
+				// Strict reuse includes the complete normalized call arguments:
+				// a changed file_path/old_string/new_string or replace_all value
+				// must not attach to an older answer, while values matching a
+				// schema-declared default are provably equivalent to omission.
+				writeField(h, "call", call.ID+"\x00"+call.Name+"\x00"+strictHistoryCallArgs(call.Name, call.Args, opts.decls))
+			} else {
+				// A call is identified by its ID, which is unique, and not by its input: Claude Code sends back the input as its tool read it, not as the model wrote it. Its Edit tool, for one, adds "replace_all": false, so keying on the input loses the session after every edit.
+				args := ""
+				if call.ID == "" {
+					args = canonicalJSON(call.Args)
+				}
+				writeField(h, "call", call.ID+"\x00"+call.Name+"\x00"+args)
 			}
-			writeField(h, "call", call.ID+"\x00"+call.Name+"\x00"+args)
 		}
 		if response := part.FunctionResponse; response != nil {
 			writeField(h, "result", response.ID+"\x00"+response.Name+"\x00"+canonicalJSON(response.Response))
@@ -348,6 +493,16 @@ func (c *acpConn) claimWithDetail(keys []string, role acpRole, owner, model stri
 }
 
 func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, owner, model string) (*acpSession, int, int, string, keyMismatchDetail) {
+	return c.claimWithOptions(keys, reqRoles, role, owner, model, sessionClaimOptions{})
+}
+
+type sessionClaimOptions struct {
+	strict      bool
+	protocolKey string
+	owner       string
+}
+
+func (c *acpConn) claimWithOptions(keys []string, reqRoles []byte, role acpRole, owner, model string, opts sessionClaimOptions) (*acpSession, int, int, string, keyMismatchDetail) {
 	c.mu.Lock()
 	var expired []*acpSession
 	defer func() {
@@ -357,7 +512,16 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 	}()
 	defer c.mu.Unlock()
 	held := len(keys) - 2 // every message but the new one
-	matchesRole := func(s *acpSession) bool {
+	roleOwnerOK := func(s *acpSession) bool {
+		if opts.strict {
+			if owner == "" {
+				if s.owner != "" {
+					return false
+				}
+			} else if s.owner != owner {
+				return false
+			}
+		}
 		switch role {
 		case roleUnknown:
 			return true
@@ -367,6 +531,15 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 			return s.owner == owner
 		}
 		return false
+	}
+	matchesRole := func(s *acpSession) bool {
+		if !roleOwnerOK(s) {
+			return false
+		}
+		if opts.strict && s.protocolKey != opts.protocolKey {
+			return false
+		}
+		return true
 	}
 	var at map[string]int
 	if role == roleOther {
@@ -383,6 +556,17 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 				continue
 			}
 			if matchesRole(s) {
+				if opts.strict {
+					matches := 0
+					for _, cand := range c.idle {
+						if cand.key == keys[held] && cand.model == model && matchesRole(cand) {
+							matches++
+						}
+					}
+					if matches > 1 {
+						return nil, 0, 0, "ambiguous_session", keyMismatchDetail{}
+					}
+				}
 				if s.forking > 0 && c.cond != nil {
 					waitForFork = true
 					break
@@ -411,6 +595,19 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 			}
 			if best >= 0 {
 				s := c.idle[best]
+				if opts.strict {
+					matches := 0
+					for _, cand := range c.idle {
+						if cand.model == model && matchesRole(cand) {
+							if sk, ok := compactionSkip(cand, keys[held]); ok && sk == bestSkip {
+								matches++
+							}
+						}
+					}
+					if matches > 1 {
+						return nil, 0, 0, "ambiguous_session", keyMismatchDetail{}
+					}
+				}
 				if s.forking > 0 && c.cond != nil {
 					c.cond.Wait()
 					continue
@@ -423,12 +620,23 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 			// A background session continues from the main history it branched from, when this request extends it; the longest such history wins.
 			best, from := -1, 0
 			for i, s := range c.idle {
-				if m, ok := at[s.branch]; ok && s.owner == owner && s.model == model && s.branch != "" && m > from {
+				if m, ok := at[s.branch]; ok && matchesRole(s) && s.model == model && s.branch != "" && m > from {
 					best, from = i, m
 				}
 			}
 			if best >= 0 {
 				s := c.idle[best]
+				if opts.strict {
+					matches := 0
+					for _, cand := range c.idle {
+						if m, ok := at[cand.branch]; ok && cand.owner == owner && cand.model == model && matchesRole(cand) && cand.branch != "" && m == from {
+							matches++
+						}
+					}
+					if matches > 1 {
+						return nil, 0, 0, "ambiguous_session", keyMismatchDetail{}
+					}
+				}
 				if s.forking > 0 && c.cond != nil {
 					c.cond.Wait()
 					continue
@@ -472,6 +680,13 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 		if role == roleOther && s.branch != "" {
 			if m, ok := at[s.branch]; ok && m > 0 {
 				return nil, 0, 0, "expired", baseDetail
+			}
+		}
+	}
+	if opts.strict {
+		for _, s := range c.idle {
+			if s.key == keys[held] && s.model == model && roleOwnerOK(s) && s.protocolKey != opts.protocolKey {
+				return nil, 0, 0, "policy_mismatch", baseDetail
 			}
 		}
 	}
@@ -571,6 +786,10 @@ func (c *acpConn) claimWithRoles(keys []string, reqRoles []byte, role acpRole, o
 
 // acquireCompactionForkSource finds the best idle session for a compaction request (exact match first, then smallest bounded trailing skip, tie-breaking by newest idleSince) and pins it against claim/mutation/eviction until release runs. Forking keeps the live owner session intact in c.idle if compaction is cancelled or retried; successful delivery reaps it in end().
 func (c *acpConn) acquireCompactionForkSource(keys []string, owner, model string) (*acpSession, int, int, func()) {
+	return c.acquireCompactionForkSourceOpts(keys, owner, model, sessionClaimOptions{})
+}
+
+func (c *acpConn) acquireCompactionForkSourceOpts(keys []string, owner, model string, opts sessionClaimOptions) (*acpSession, int, int, func()) {
 	held := len(keys) - 2
 	if !c.sessionFork || held < 1 {
 		return nil, 0, 0, nil
@@ -598,6 +817,11 @@ func (c *acpConn) acquireCompactionForkSource(keys []string, owner, model string
 		if s.model != model || (s.owner != owner && s.owner != "") {
 			continue
 		}
+		if opts.strict {
+			if (owner == "" && s.owner != "") || (owner != "" && s.owner != owner) || s.protocolKey != opts.protocolKey {
+				continue
+			}
+		}
 		skip, ok := compactionSkip(s, keys[held])
 		if !ok {
 			continue
@@ -609,6 +833,24 @@ func (c *acpConn) acquireCompactionForkSource(keys []string, owner, model string
 	if best == nil {
 		c.mu.Unlock()
 		return nil, 0, 0, nil
+	}
+	if opts.strict {
+		matches := 0
+		for _, s := range c.idle {
+			if now.Sub(s.idleSince) > idleTimeoutFor(s) || s.model != model || s.protocolKey != opts.protocolKey {
+				continue
+			}
+			if (owner == "" && s.owner != "") || (owner != "" && s.owner != owner) {
+				continue
+			}
+			if sk, ok := compactionSkip(s, keys[held]); ok && sk == bestSkip {
+				matches++
+			}
+		}
+		if matches > 1 {
+			c.mu.Unlock()
+			return nil, 0, 0, nil
+		}
 	}
 	best.forking++
 	c.mu.Unlock()
@@ -673,6 +915,10 @@ func (c *acpConn) acquireForkSource(keys []string, ccSession, model string, minF
 
 // acquireForkSourceDetail is acquireForkSource plus a static privacy-safe reason when no fork source is acquired.
 func (c *acpConn) acquireForkSourceDetail(keys []string, ccSession, model string, minFrom int) (*acpSession, int, func(), string) {
+	return c.acquireForkSourceDetailOpts(keys, ccSession, model, minFrom, sessionClaimOptions{})
+}
+
+func (c *acpConn) acquireForkSourceDetailOpts(keys []string, ccSession, model string, minFrom int, opts sessionClaimOptions) (*acpSession, int, func(), string) {
 	held := len(keys) - 2
 	start := max(2, minFrom+1)
 	if !c.sessionFork {
@@ -713,6 +959,14 @@ func (c *acpConn) acquireForkSourceDetail(keys []string, ccSession, model string
 		if !ok {
 			continue
 		}
+		if opts.strict {
+			if s.protocolKey != opts.protocolKey {
+				continue
+			}
+			if (opts.owner == "" && s.owner != "") || (opts.owner != "" && s.owner != opts.owner) {
+				continue
+			}
+		}
 		if best == nil || betterForkSource(s, best, m, bestFrom, ccSession, model) {
 			best, bestFrom = s, m
 		}
@@ -723,6 +977,31 @@ func (c *acpConn) acquireForkSourceDetail(keys []string, ccSession, model string
 			go c.closeSessions(expired)
 		}
 		return nil, 0, nil, "no_prefix_match"
+	}
+	if opts.strict {
+		bestSameCC := ccSession != "" && best.ccSession == ccSession
+		bestSameModel := best.model == model
+		matches := 0
+		for _, s := range c.idle {
+			if s.protocolKey != opts.protocolKey {
+				continue
+			}
+			if (opts.owner == "" && s.owner != "") || (opts.owner != "" && s.owner != opts.owner) {
+				continue
+			}
+			if m, ok := at[s.key]; ok && m == bestFrom &&
+				(ccSession != "" && s.ccSession == ccSession) == bestSameCC &&
+				(s.model == model) == bestSameModel && s.main == best.main {
+				matches++
+			}
+		}
+		if matches > 1 {
+			c.mu.Unlock()
+			if len(expired) > 0 {
+				go c.closeSessions(expired)
+			}
+			return nil, 0, nil, "ambiguous_source"
+		}
 	}
 	best.forking++
 	c.mu.Unlock()
@@ -920,7 +1199,13 @@ type acpExchange struct {
 	sentSysBytes   int
 	sentToolsBytes int
 	lastMsgBytes   int
+	lastAttemptID  string
+	request        translate.Request
 	result         acp.PromptResponse
+	historyOpts    historyKeyOptions
+	protocolKey    string
+	strict         bool
+	plan           *acpInputPlan
 }
 
 // release decrements active-owner tracking (if registered) and releases the underlying acpConn hold idempotently.
@@ -950,11 +1235,35 @@ func (x *acpExchange) end(answer []*genai.Part, delivered bool) {
 	}
 	s := x.session
 	s.owner, s.ccSession, s.main, s.auxiliary = x.owner, x.ccSession, x.role == roleMain, x.auxiliary
-	fullKeys := historyKeys(append(slices.Clone(x.contents), &genai.Content{Role: genai.RoleModel, Parts: answer}))
+	fullKeys := historyKeysWithOptions(append(slices.Clone(x.contents), &genai.Content{Role: genai.RoleModel, Parts: answer}), x.historyOpts)
 	recordHistoryKeys(s, fullKeys)
 	if x.branch != "" {
 		s.branch = x.branch
 		s.branchMsgs = x.branchMsgs
 	}
+	s.protocolKey = x.protocolKey
+	s.explicitOwner = x.ccSession != ""
 	x.c.keepSession(s)
+}
+
+// acpSessionProtocolKey identifies the protocol configuration under which a
+// session's history was recorded. Strict session reuse requires an identical
+// key so history written under a different mode/policy/constraint set is
+// never attached to a new request.
+func acpSessionProtocolKey(req translate.Request) string {
+	h := sha256.New()
+	writeField(h, "mode", string(req.Mode))
+	writeField(h, "policy", req.PolicyRev)
+	writeField(h, "task", req.TaskID)
+	keys := make([]string, 0, len(req.RequiredConstraints))
+	for k, v := range req.RequiredConstraints {
+		if v {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		writeField(h, "required", k)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }

@@ -163,7 +163,7 @@ func TestOpenAITextRequestAndUsage(t *testing.T) {
 
 func TestOpenAIToolChoiceModes(t *testing.T) {
 	backend, fake := newOpenAITest(t, func(w http.ResponseWriter, path string, body map[string]any) {
-		writeJSONReply(w, http.StatusOK, completedResponse(``, textUsage))
+		writeJSONReply(w, http.StatusOK, completedResponse(`{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}`, textUsage))
 	})
 	for choice, want := range map[string]string{"auto": "auto", "any": "required", "none": "none"} {
 		recorder := post(t, backend, "/v1/messages", `{"max_tokens":5,"tools":[{"name":"Read","input_schema":{"type":"object"}}],"tool_choice":{"type":"`+choice+`"},"messages":[{"role":"user","content":"hi"}]}`)
@@ -256,7 +256,7 @@ func TestOpenAIParallelToolRoundTrip(t *testing.T) {
 // TestOpenAIForeignToolIDs covers a session started on Anthropic and resumed here: its tool_use IDs carry no OpenAI call_id, so calls get synthetic call IDs that their results reuse.
 func TestOpenAIForeignToolIDs(t *testing.T) {
 	backend, fake := newOpenAITest(t, func(w http.ResponseWriter, path string, body map[string]any) {
-		writeJSONReply(w, http.StatusOK, completedResponse(``, textUsage))
+		writeJSONReply(w, http.StatusOK, completedResponse(`{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}`, textUsage))
 	})
 	recorder := post(t, backend, "/v1/messages", `{"max_tokens":5,"messages":[{"role":"user","content":"x"},
 		{"role":"assistant","content":[{"type":"text","text":"checking"},{"type":"tool_use","id":"toolu_01A","name":"Read","input":{}},{"type":"tool_use","id":"toolu_01B","name":"Read","input":{}}]},

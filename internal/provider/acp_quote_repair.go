@@ -18,6 +18,8 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"google.golang.org/genai"
+
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 )
 
 var (
@@ -244,6 +246,28 @@ func (a *AntigravityACP) repairSessionModel(c *acpConn) (string, sessionModelKin
 	return a.background, sessionModelBackground
 }
 
+// repairModelPolicy returns the model and session kind to use for a
+// model-based parameter repair and whether auxiliary configuration allows the
+// call. When the configured repair model is restricted, an explicitly allowed
+// fallback may be used; otherwise no repair model call is made.
+func (a *AntigravityACP) repairModelPolicy(x *acpExchange) (string, sessionModelKind, bool) {
+	model, kind := a.repairSessionModel(x.c)
+	cfg := acpAuxiliaryConfig()
+	if !cfg.AllowsPurpose("param_repair") {
+		return model, kind, false
+	}
+	if cfg.AllowsModel(model) {
+		return model, kind, true
+	}
+	if x != nil && x.session != nil && x.session.model != "" && cfg.AllowsModel(x.session.model) && cfg.AllowsFallback(x.session.model) {
+		return x.session.model, sessionModelMain, true
+	}
+	if fallback, ok := acpAuxiliaryFallbackModel(cfg, model); ok && cfg.AllowsModel(fallback) && cfg.AllowsFallback(fallback) {
+		return fallback, sessionModelMain, true
+	}
+	return model, kind, false
+}
+
 func formatAllowedTools(names map[string]struct{}) string {
 	if len(names) == 0 {
 		return "(any)"
@@ -257,7 +281,7 @@ func formatAllowedTools(names map[string]struct{}) string {
 }
 
 // disambiguateQuotes asks the isolated ephemeral fast-model session s which marked double quotes in tagged must be escaped.
-func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, c *acpConn, s *acpSession, round int, syntaxErr string, names map[string]struct{}, tagged string, maxID int) ([]int, bool) {
+func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, x *acpExchange, s *acpSession, round int, syntaxErr string, names map[string]struct{}, tagged string, maxID int, rawAnswer string) ([]int, bool) {
 	var prompt string
 	if round == 1 {
 		prompt = fmt.Sprintf("Allowed tool names: %s\nJSON syntax error: %s\n\n<malformed_json_excerpt>\n%s\n</malformed_json_excerpt>\n", formatAllowedTools(names), syntaxErr, tagged)
@@ -275,7 +299,18 @@ func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, c *acpConn, s *
 		raw         strings.Builder
 		sawToolCall bool
 	)
-	_, err := a.prompt(ctx, c, s, acpPiece{text: fullPrompt}, acp.SessionConfigValueId("low"), func(update acp.SessionUpdate) {
+	level := acp.SessionConfigValueId("low")
+	repairReq := x.request
+	repairReq.Purpose = "param_repair"
+	if acpStrict(repairReq) {
+		level = acp.SessionConfigValueId(strings.ToLower(string(repairReq.ThinkingLevel)))
+	}
+	opt := promptTraceOptions{
+		req: repairReq, purpose: "param_repair", parentAttemptID: x.lastAttemptID,
+		trigger: "malformed_tool_envelope", repairType: "tagged_quote_disambiguation",
+		beforeDigest: protocol.Digest(rawAnswer), segment: 1, segments: 1, generation: 1,
+	}
+	_, _, err := a.promptTraced(ctx, x.c, s, acpPiece{text: fullPrompt}, level, func(update acp.SessionUpdate) {
 		if update.ToolCall != nil {
 			mu.Lock()
 			sawToolCall = true
@@ -287,7 +322,7 @@ func (a *AntigravityACP) disambiguateQuotes(ctx context.Context, c *acpConn, s *
 			raw.WriteString(chunk.Content.Text.Text)
 			mu.Unlock()
 		}
-	})
+	}, opt)
 	if err != nil {
 		return nil, false
 	}
@@ -319,6 +354,10 @@ func validRepairedToolParts(parts []*genai.Part, names map[string]struct{}) bool
 // repairMalformedQuotes fixes unescaped double quotes inside a large malformed tool call by asking an ephemeral fast-model session (reused across rounds of the same answer and closed when done) to identify bad quote markers and inserting only backslash bytes in clean.
 func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchange, rawAnswer string, names map[string]struct{}) (string, int, bool) {
 	if a.unguarded.Load() {
+		return "", 0, false
+	}
+	model, kind, allowed := a.repairModelPolicy(x)
+	if !allowed {
 		return "", 0, false
 	}
 	repairCtx, cancel := context.WithTimeout(ctx, quoteRepairTotalTimeout)
@@ -359,7 +398,6 @@ func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchan
 			if x.c.systemPromptAppend {
 				systemAppend = agyCommands.text(quoteRepairSystemPrompt)
 			}
-			model, kind := a.repairSessionModel(x.c)
 			s, openErr := a.newSession(stepCtx, x.c, model, systemAppend, kind)
 			if openErr != nil {
 				stepCancel()
@@ -367,7 +405,7 @@ func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchan
 			}
 			repairSession = s
 		}
-		ids, ok := a.disambiguateQuotes(stepCtx, x.c, repairSession, rounds, syn.Error(), names, tagged, len(positions))
+		ids, ok := a.disambiguateQuotes(stepCtx, x, repairSession, rounds, syn.Error(), names, tagged, len(positions), rawAnswer)
 		stepCancel()
 		if !ok {
 			return "", rounds, false
@@ -382,6 +420,8 @@ func (a *AntigravityACP) repairMalformedQuotes(ctx context.Context, x *acpExchan
 		if parseErr == nil {
 			cleanTail := detail.repairedTail == "" || (allowMissingOuterBrace && detail.repairedTail == "missing_outer_brace")
 			if detail.exact && detail.extraBraces == 0 && detail.extraClosing == "" && cleanTail && validRepairedToolParts(parts, names) {
+				recordModelRepairOutcome(x.request.Trace, "tagged_quote_disambiguation", next,
+					"model-assisted tagged quote disambiguation succeeded; repaired answer digests recorded")
 				return next, rounds, true
 			}
 			return "", rounds, false
@@ -462,8 +502,12 @@ func parseBoundaryVerifyVerdict(raw string, expected int) bool {
 }
 
 // verifyMultiToolBoundaries asks one isolated ephemeral fast-model session whether every candidate call-separator comma in cand is a genuine tool_uses array separator rather than literal text inside a string value. Fails closed on any error, timeout, tool call attempt, or unconfirmed boundary.
-func (a *AntigravityACP) verifyMultiToolBoundaries(ctx context.Context, x *acpExchange, cand multiToolRepairCandidate, names map[string]struct{}) bool {
+func (a *AntigravityACP) verifyMultiToolBoundaries(ctx context.Context, x *acpExchange, cand multiToolRepairCandidate, names map[string]struct{}, rawAnswer string) bool {
 	if a.unguarded.Load() || len(cand.splitOffsets) == 0 || len(cand.splitOffsets) > maxMultiToolVerifyBoundaries {
+		return false
+	}
+	model, kind, allowed := a.repairModelPolicy(x)
+	if !allowed {
 		return false
 	}
 	stepCtx, cancel := context.WithTimeout(ctx, quoteRepairStepTimeout)
@@ -473,7 +517,6 @@ func (a *AntigravityACP) verifyMultiToolBoundaries(ctx context.Context, x *acpEx
 	if x.c.systemPromptAppend {
 		systemAppend = agyCommands.text(boundaryVerifySystemPrompt)
 	}
-	model, kind := a.repairSessionModel(x.c)
 	s, err := a.newSession(stepCtx, x.c, model, systemAppend, kind)
 	if err != nil {
 		return false
@@ -494,7 +537,18 @@ func (a *AntigravityACP) verifyMultiToolBoundaries(ctx context.Context, x *acpEx
 		raw         strings.Builder
 		sawToolCall bool
 	)
-	_, err = a.prompt(stepCtx, x.c, s, acpPiece{text: fullPrompt}, acp.SessionConfigValueId("low"), func(update acp.SessionUpdate) {
+	level := acp.SessionConfigValueId("low")
+	repairReq := x.request
+	repairReq.Purpose = "param_repair"
+	if acpStrict(repairReq) {
+		level = acp.SessionConfigValueId(strings.ToLower(string(repairReq.ThinkingLevel)))
+	}
+	opt := promptTraceOptions{
+		req: repairReq, purpose: "param_repair", parentAttemptID: x.lastAttemptID,
+		trigger: "malformed_tool_envelope", repairType: "multi_tool_boundary_verify",
+		beforeDigest: protocol.Digest(rawAnswer), segment: 1, segments: 1, generation: 1,
+	}
+	_, _, err = a.promptTraced(stepCtx, x.c, s, acpPiece{text: fullPrompt}, level, func(update acp.SessionUpdate) {
 		if update.ToolCall != nil {
 			mu.Lock()
 			sawToolCall = true
@@ -506,7 +560,7 @@ func (a *AntigravityACP) verifyMultiToolBoundaries(ctx context.Context, x *acpEx
 			raw.WriteString(chunk.Content.Text.Text)
 			mu.Unlock()
 		}
-	})
+	}, opt)
 	if err != nil {
 		return false
 	}
@@ -516,5 +570,34 @@ func (a *AntigravityACP) verifyMultiToolBoundaries(ctx context.Context, x *acpEx
 	if triedTool {
 		return false
 	}
-	return parseBoundaryVerifyVerdict(answer, len(cand.splitOffsets))
+	if !parseBoundaryVerifyVerdict(answer, len(cand.splitOffsets)) {
+		return false
+	}
+	recordModelRepairOutcome(repairReq.Trace, "multi_tool_boundary_verify", cand.patched,
+		"model-assisted multi-tool boundary verification succeeded; repaired answer digests recorded")
+	return true
+}
+
+// recordModelRepairOutcome marks the latest auxiliary repair attempt with the
+// repaired payload digest and emits a readable diagnostic. Only digests are
+// stored; raw tool arguments never enter the turn record.
+func recordModelRepairOutcome(trace *protocol.Turn, repairType, after, message string) {
+	if trace == nil {
+		return
+	}
+	snap := trace.Snapshot()
+	attemptID := ""
+	for _, attempt := range snap.Attempts {
+		if attempt.RepairType == repairType && attempt.Origin != "local" {
+			attemptID = attempt.AttemptID
+		}
+	}
+	if attemptID != "" {
+		trace.UpdateAttempt(attemptID, func(rec *protocol.AttemptRecord) {
+			rec.AfterDigest = protocol.Digest(after)
+		})
+	}
+	trace.AddDiagnostic(protocol.Diagnostic{
+		Code: "model_repair", Stage: protocol.StageTool, Message: message, Severity: "info",
+	})
 }

@@ -48,6 +48,8 @@ type SafeguardVerdict struct {
 type OutputConfig struct {
 	// Effort is low, medium, high, xhigh or max.
 	Effort string `json:"effort,omitempty"`
+	// Format carries Anthropic's structured-output request when present.
+	Format json.RawMessage `json:"format,omitempty"`
 }
 
 type ThinkingConfig struct {
@@ -83,8 +85,9 @@ type SystemToolChange struct {
 }
 
 type ToolChoice struct {
-	Type string `json:"type"`
-	Name string `json:"name,omitempty"`
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	DisableParallelToolUse bool   `json:"disable_parallel_tool_use,omitempty"`
 }
 
 type ContentBlock struct {
@@ -121,6 +124,9 @@ type Response struct {
 	StopSequence     *string           `json:"stop_sequence"`
 	Usage            Usage             `json:"usage"`
 	SafeguardResults []SafeguardResult `json:"safeguard_results,omitempty"`
+	// NeoSwitch carries redacted local tracing/diagnostic metadata when
+	// present; Anthropic clients ignore unknown response fields.
+	NeoSwitch any `json:"neoswitch,omitempty"`
 }
 
 type Usage struct {
@@ -145,6 +151,9 @@ type ErrorResponse struct {
 }
 
 type Error struct {
-	Type    string `json:"type"`
-	Message string `json:"message"`
+	Type       string `json:"type"`
+	Message    string `json:"message"`
+	ReasonCode string `json:"reason_code,omitempty"`
+	Stage      string `json:"stage,omitempty"`
+	Retryable  *bool  `json:"retryable,omitempty"`
 }

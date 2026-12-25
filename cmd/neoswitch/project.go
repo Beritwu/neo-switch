@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/yldm-ai/neo-switch/internal/daemon"
+	"github.com/yldm-ai/neo-switch/internal/protocol"
 	"github.com/yldm-ai/neo-switch/internal/provider"
 	"github.com/yldm-ai/neo-switch/internal/server"
 )
@@ -847,7 +848,7 @@ func runDaemon(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(os.Stderr, "NeoSwitch daemon on %s (%s, model %s)\n", state.BaseURL(), backendName, model)
-	config := server.Config{Model: model, Token: state.Token, ShowThinking: server.ShowThinkingFromEnv()}
+	config := server.Config{Model: model, Token: state.Token, ShowThinking: server.ShowThinkingFromEnv(), TraceDir: protocol.TraceDir("", dir)}
 	if backend != nil {
 		config.Backend = backend
 	}
